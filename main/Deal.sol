@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0
-pragma solidity ^0.8.20;
+//SPDX-License-Identifier: UNLICENCE
+pragma solidity ^0.9.0;
 
 contract Deal {
 /// Addresses
@@ -8,30 +8,25 @@ contract Deal {
     address public seller;
     address public buyer;
 
-    // Address of self-assigned courier 
+    // Address of ONE assigned courier (through job listing confirmation process)
     address public courier;
 
 /// Events 
 
     // For every listProduct()
-    event ProductListed(uint id, string name, uint stock, price);
+    event ProductListed(uint id, string name, uint stock, uint price);
     // For every sendOrder() 
     // order_id is unique, changes OrderStatus to PENDING
     event OrderSent(uint order_id, string product_name, uint quantity, address buyer);
     // Changes OrderStatus to CONFIRMED
-    event OrderConfirmed(uint order_id, address buyer);
-    event InvoiceCreated(uint invoice_id, address buyer);
+    event OrderConfirmed(uint order_id);
+    // Changes InvoiceStatus to PENDING
+    event InvoiceSent(uint invoice_id);
     // Changes InvoiceStatus to PAID
     event InvoicePaid();
     event Delivered();
 
 /// Data
-
-    // Based on BuyerType, the process specifications for b2c and b2b are determined
-    enum BuyerType {
-        B2C,
-        B2B
-    }
 
     struct Seller {
         address addr;
@@ -40,11 +35,18 @@ contract Deal {
         bool init;
     }
 
+    // Based on BuyerType, the process specifications for b2c and b2b are determined
+    enum BuyerType {
+        B2C,
+        B2B
+    }
+
+    // B2C or B2B type buyer
     struct Buyer {
         address addr;
         string name;
-        BuyerType buyer_type;
 
+        BuyerType buyer_type;
         bool init;
     }
 
@@ -52,8 +54,6 @@ contract Deal {
     struct Courier {
         address addr;
         uint saved_pay;
-        // maybe
-        //BuyerType certification;
 
         bool init;
     }
@@ -70,9 +70,18 @@ contract Deal {
         bool init;
     }
 
+    // Enum of possible statuses of Shipment
     enum ShipmentStatus {
-        SHIPPED,
-
+        // Assigned when order is sent
+        PENDING,
+        // Began shipping
+        CONFIRMED,
+        // Claimed by Courier
+        CLAIMED,
+        // Available for pick-up by buyer
+        DELIVERED,
+        // Received by Buyer
+        RECEIVED
     }
 
     // Shipment of order(s). Can contain only one type of item for v0.1
@@ -99,7 +108,7 @@ contract Deal {
         CANCELLED
     }
 
-    // Buyer's order. Can contain only one type of item for v0.1
+    // Buyer's order
     struct Order {
         uint order_id;
         string product_name;
@@ -127,22 +136,37 @@ contract Deal {
         // Price of order + courier fee + service fee ?
         uint price;
         uint creation_datetime;
+        uint payment_deadline;
 
         InvoiceStatus status;
         bool init;
     }
 
-    // Map things in order to store them
+    // Store relevant data
     mapping(uint => Order) orders;
     mapping(uint => Invoice) invoices;
     mapping(uint => Product) products;
     
+    mapping(address => uint) balances;
+
     // Sequences aka ids
     uint orderseq;
     uint invoiceseq;
     uint productseq;
 
-/// Functions, markings "(1)", "(2)", ... represent the sequence of order fulfillment flow
+/// Help functions
+
+    // Safely pays an address 'amount' worth of wei
+    function safe_transfer(address receiver_addr, uint amount) internal{
+        require(receiver_addr != address(0), "Invalid receiver");
+        require(balances[msg.sender] >= amount, "Not enough balance");
+
+        // Do payment transfer and catch failure
+        (bool success, ) = payable(receiver_addr).call{value: amount}("");
+        require(success, "Transfer failed");
+    }
+
+/// Main functions, markings "(1)", "(2)", ... represent the sequence of order fulfillment flow
 
     // C-tor of S.C.
     constructor(address _buyer){
@@ -156,22 +180,21 @@ contract Deal {
         require(msg.sender == seller);
 
         products[productseq] = Product(productseq, product_name, product_stock, product_price, true);
-        productseq++;
 
         emit ProductListed(productseq, product_name, product_stock, product_price);
+        productseq++;
     }
     
     // (2) Buyer places an order
     function sendOrder(uint quantity, string memory product_name) public {
         require(msg.sender == buyer);
 
-        orderseq++;
-
-        // Store order - no shipment yet
+        // Store order - shipment nulled
         orders[orderseq] = Order(orderseq, product_name, quantity, 0, 
-                                 Shipment(0, 0, 0, 0, 0, 0, "", false), OrderStatus.PENDING, true);
+                                Shipment(0, address(0), address(0), 0, 0, 0, ShipmentStatus.PENDING, false), OrderStatus.PENDING, true);
         
         emit OrderSent(orderseq, product_name, quantity, buyer);
+        orderseq++;
     }
 
     // (2.1) Seller confirms order
@@ -187,9 +210,19 @@ contract Deal {
         emit OrderConfirmed(order_id);
     }
 
-    // (3) Seller initiates invoice sending
-    function sendInvoice() payable public {
-        
+    // (3) Seller initiates invoice, s.c. sends
+    function sendInvoice(uint order_id) public {
+        require(msg.sender == seller);
+
+        // Order must be valid and confirmed
+        require(orders[order_id].init);
+        require(orders[order_id].status == OrderStatus.CONFIRMED);
+
+        invoices[invoiceseq] = Invoice(invoiceseq, order_id, orders[order_id].total, block.timestamp, block.timestamp + 1 days,
+                                       InvoiceStatus.UNPAID, true);
+
+        emit InvoiceSent(invoiceseq);
+        invoiceseq++;
     }
 
 }
