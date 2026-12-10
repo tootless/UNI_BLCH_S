@@ -15,17 +15,25 @@ contract Deal {
 
 /// Events 
 
+    // Changes statuses of: ... to cancel state
+    // Initiates refund
+    event OrderCancelled();
+    // Full refund to buyer
+    event BuyerRefunded();
+    
     // For every listProduct()
-    event ProductListed(uint id, string name, uint stock, uint price);
-    // For every sendOrder() 
-    // order_id is unique, changes OrderStatus to PENDING
-    event OrderSent(uint order_id, string product_name, uint quantity, address buyer);
+    event ProductListed(uint indexed product_id, string name, uint stock, uint price);
+    // Changes OrderStatus to PENDING
+    event OrderSent(uint indexed order_id, uint indexed product_id, uint quantity, address buyer);
     // Changes OrderStatus to CONFIRMED
-    event OrderConfirmed(uint order_id);
+    event OrderConfirmed(uint indexed order_id);
     // Changes InvoiceStatus to UNPAID
     event InvoiceSent(uint indexed invoice_id, uint indexed order_id, address buyer);
     // Changes InvoiceStatus to PAID
     event InvoicePaid(uint indexed invoice_id, uint amount, address buyer);
+    // Associates Order with Shipment
+    // Changes ShipmentStatus to UNCONFIRMED
+    event ShipmentCreated(uint indexed shipment_id, uint indexed order_id);
     event Delivered();
 
 /// Data
@@ -75,6 +83,7 @@ contract Deal {
         uint stock;
         uint price;
 
+        // Is available
         bool init;
     }
 
@@ -82,6 +91,8 @@ contract Deal {
     enum ShipmentStatus {
         // Assigned when order is sent
         PENDING,
+        // Shipment is created
+        UNCONFIRMED,
         // Began shipping
         CONFIRMED,
         // Claimed by Courier
@@ -120,7 +131,7 @@ contract Deal {
     struct Order {
         uint order_id;
         address buyer;
-        string product_name;
+        uint product_id;
         uint quantity;
         // Price of goods * quantity
         uint total;
@@ -165,10 +176,9 @@ contract Deal {
     uint productseq;
 
 /// Help functions
-    // function to hold money that increases x.payout and the contract's balance
 
     // Safely transfers wei to receiver from sender
-    // MUST DO struct.payout = 0 AFTER USE
+    // MUST DO (msg.sender struct).payout = 0 AFTER USE
     function safe_transfer(address payable receiver_addr, uint amount) internal{
         require(receiver_addr != address(0), "Invalid receiver");
         require(msg.sender != receiver_addr, "Receiver and sender cannot be the same");
@@ -183,16 +193,23 @@ contract Deal {
 /// Sequence functions, markings "(1)", "(2)", ... represent the sequence of order fulfillment flow
 
     // C-tor of S.C.
+    // Initialise with 0 payout (owed money)
     // buyerType "B2C" or "B2B"
     constructor(address buyerAddr, BuyerType buyerType){
         // Seller is owner of contract
-        seller = Seller(msg.sender, "Seller", true);
-        buyer = Buyer(buyerAddr, "Buyer", buyerType, true);
+        seller = Seller(msg.sender, "Seller", 0, true);
+        buyer = Buyer(buyerAddr, "Buyer", 0, buyerType, true);
     }
 
     // (1) Seller lists a product
     function listProduct(string memory product_name, uint product_stock, uint product_price) public{
         require(msg.sender == seller.addr);
+        // Check product rules
+        require(product_stock > 0);
+        require(product_price > 0);
+        // Check that product name is not empty (compare bytes with etherium built in hash function)
+        string memory empty = "";
+        require(keccak256(bytes(product_name)) != keccak256(bytes(empty)));
 
         products[productseq] = Product(productseq, product_name, product_stock, product_price, true);
 
@@ -201,21 +218,30 @@ contract Deal {
     }
     
     // (2) Buyer places an order
-    function sendOrder(uint quantity, string memory product_name) public {
-        require(msg.sender == buyer.addr);
+    function sendOrder(uint product_id, uint quantity) public {
+        require(msg.sender == buyer.addr,
+                "Only buyer can place order");
+
+        // Check product stock rules
+        require(products[product_id].init, 
+                "Product unavailable");
+        require(quantity > 0, 
+                "Quantity chosen must be more than zero");
+        require(products[product_id].stock >= quantity, 
+                "Not enough stock");
 
         // Store order - shipment nulled
-        orders[orderseq] = Order(orderseq, buyer.addr, product_name, quantity, 0, 
+        orders[orderseq] = Order(orderseq, buyer.addr, product_id, quantity, 0, 
                                 Shipment(0, address(0), address(0), 0, 0, 0, ShipmentStatus.PENDING, false), OrderStatus.PENDING, true);
         
-        emit OrderSent(orderseq, product_name, quantity, buyer.addr);
+        emit OrderSent(orderseq, product_id, quantity, buyer.addr);
         orderseq++;
     }
 
     // (2.1) Seller confirms order
     function confirmOrder(uint order_id) public {
         require(msg.sender == seller.addr);
-        
+
         // Order must be valid and pending
         require(orders[order_id].init);
         require(orders[order_id].status == OrderStatus.PENDING);
@@ -256,6 +282,11 @@ contract Deal {
         invoices[invoice_id].status = InvoiceStatus.PAID;
 
         emit InvoicePaid(invoice_id, msg.value, buyer.addr);
+    }
+
+    // (4) Create the shipment
+    function createShipment(uint invoice_id) public {
+        
     }
 
 }
