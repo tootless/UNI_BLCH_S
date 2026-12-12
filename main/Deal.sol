@@ -38,7 +38,11 @@ contract Deal {
     event ShipmentCreated(uint indexed shipment_id, uint indexed order_id);
     event JobListed(uint indexed shipment_id);
     event JobClaimed(uint indexed shipment_id);
-    event Delivered();
+    event DeliveryTransit(uint indexed shipment_id, uint out_timestamp);
+    event DeliveryComplete(uint indexed shipment_id, uint indexed order_id, uint out_timestamp, uint drop_timestamp, uint time_passed);
+    event DeliveryReceived(uint indexed order_id, address buyer);
+    event OrderComplete(uint indexed order_id, address buyer);
+
 
 /// Data
 
@@ -122,6 +126,13 @@ contract Deal {
         RECEIVED
     }
 
+    // Types of drop off location
+    // b2c: parcel box, b2b: custom location
+    enum DeliveryType {
+        PARCEL_BOX,
+        CUSTOM_LOC
+    }
+
     // Shipment of order(s). Can contain only one order for v0.1
     // Shipment is carried out by Seller-assigned Courier
     struct Shipment {
@@ -133,13 +144,15 @@ contract Deal {
         // Price of shipping. Based on BuyerType
         uint total;
         // Date of ship out
-        uint ship_datetime;
+        uint out_timestamp;
         // Date of drop off
-        uint drop_datetime;
-        // Final deadline of order pickup - for b2b it is the pickup datetime of the current cycle (e.g. 'day (1, 2 or 3), time xx:xx')
-        uint deadline_datetime;
+        uint drop_timestamp;
+        // Final deadline of order pickup - b2b: pickup timestamp of the current cycle (e.g. 'day (1, 2 or 3), time xx:xx')
+        uint deadline_timestamp;
         // Location
         Location drop_location;
+        // Type of drop off location
+        DeliveryType delivery_type;
 
         ShipmentStatus status;
         bool init;
@@ -148,7 +161,9 @@ contract Deal {
     // Enum of possible statuses of Order
     enum OrderStatus {
         PENDING,
+        // Buyer received from location
         CONFIRMED,
+        // End of flow
         COMPLETE,
         CANCELLED
     }
@@ -182,8 +197,8 @@ contract Deal {
         uint order_id;
         // Price of order + courier fee (eventually include distance calculation in the courier fee)
         uint total;
-        uint creation_datetime;
-        // 1 day from creation datetime
+        uint creation_timestamp;
+        // 1 day after creation_timestamp
         uint payment_deadline;
 
         InvoiceStatus status;
@@ -238,17 +253,16 @@ contract Deal {
     }
     
     // Adds or removes payout from receiving party
-    // The sender_addr MUST be msg.sender, this is NOT checked in this function
     // Amount can be negative
     function managePayout(address receiver_addr, int256 amount) internal {
-        require(payouts[receiver_addr] >= uint256(-amount), 
+        require(payouts[receiver_addr] >= uint(-amount), 
                 "Insufficient payout");
 
         if (amount >= 0) {
-            payouts[receiver_addr] += uint256(amount);
+            payouts[receiver_addr] += uint(amount);
         } 
         else {
-            payouts[receiver_addr] -= uint256(-amount);
+            payouts[receiver_addr] -= uint(-amount);
         }
     }
 
@@ -265,9 +279,10 @@ contract Deal {
 
     // Calculates Shipping fee in wei
     // Shipping fee is the pay the seller will get and buyer must pay
-    function calculateShippingFee() public view returns (uint){
-        uint b2c_fee = 1500; 
-        uint b2b_fee = 2500;
+    // Based on buyer type and location
+    function calculateShippingFee(Location chosen_location) public view returns (uint){
+        uint b2c_fee = 1500 + (chosen_location.x + chosen_location.y) / 1000; 
+        uint b2b_fee = 2500 + (chosen_location.x + chosen_location.y) / 100;
 
         return (buyer.buyer_type == BuyerType.B2C ? b2c_fee : b2b_fee);
     }
@@ -291,8 +306,10 @@ contract Deal {
     // Checks if location adheres to rules:
     // B2C: must be a location that corresponds to one of the parcel boxes
     // B2B: must be a location that does not correspond to any parcel box 
-    //      must be within a 20000 meter radius of any parcel box
+    //      must be within a 20000 meter radius of any parcel box - not v1.0
     function isValidLocation(uint order_id, Location chosen_location) internal view returns (bool) {
+
+
         return false;
     }
 
@@ -335,7 +352,7 @@ contract Deal {
         // Store order in s.c., initialise shipment with no courier or dates
         orders[orderseq] = Order(orderseq, buyer.addr, product_id, quantity, order_total,
                                  Shipment(shipmentseq, orderseq, address(0), buyer.addr, 0, 0, 0,
-                                          calculateShippingFee(orderseq, chosen_location),
+                                          calculateShippingFee(chosen_location),
                                           chosen_location, ShipmentStatus.PENDING, true));
         
         emit OrderSent(orderseq, product_id, quantity, buyer.addr);
@@ -404,7 +421,7 @@ contract Deal {
     }
 
     // (5) Seller lists Courier job
-    function listJob(uint shipment_id) public {
+    function listJob(uint shipment_id) view public {
         require(msg.sender == seller.addr, 
                 "Only seller");
         require(orders[shipment_id].init, 
@@ -416,7 +433,7 @@ contract Deal {
     }
 
     // (5.1) Courier claims job (if is elligible) and is assigned to a shipment
-    function assignCourier(uint shipment_id) public {
+    function assignCourier(uint shipment_id) view public {
         require(shipments[shipment_id].status == ShipmentStatus.LISTED,
                 "Job unavailable");
         // Find which courier is calling
@@ -435,21 +452,71 @@ contract Deal {
         emit JobClaimed(shipment_id);
     }
 
-    // (5.2) Courier begins delivery, notification to buyer
-    function beginDelivery(uint shipment_id) public {
+    // (5.2) Courier begins delivery of shipment, notification to buyer
+    function beginDelivery(uint shipment_id) view public {
         require(msg.sender == shipments[shipment_id].courier_addr,
                 "Only Courier");
         require(shipments[shipment_id].status == ShipmentStatus.ASSIGNED,
-                "Shipment does not exist");
+                "Shipment is not assigned");
         
-        // Change shipment state
+        // Change shipment state and ship out timestamp
+        shipments[shipment_id].out_timestamp = block.timestamp;
         shipments[shipment_id].status = ShipmentStatus.DELIVERING;
 
         emit DeliveryTransit(shipment_id);
     }
 
-    // (6) Courier completes delivery (puts into location)
-    function completeDelivery(uint shipment_id, uint order_id) public {
+    // (6) Courier completes delivery (drops off shipment at location)
+    function completeDelivery(uint shipment_id, uint order_id) view public {
+        require(msg.sender == shipments[shipment_id].courier_addr,
+                "Only Courier");
+        require(shipments[shipment_id].status == ShipmentStatus.DELIVERING,
+                "Shipment delivery has not been started");   
+        
+        // Change shipment state and drop off timestamp
+        shipments[shipment_id].drop_timestamp = block.timestamp;
+        shipments[shipment_id].status = ShipmentStatus.DELIVERED;
+        
+        uint time_passed = shipments[shipment_id].drop_timestamp - shipments[shipment_id].out_timestamp;
 
+        emit DeliveryComplete(shipment_id, order_id, out_timestamp, drop_timestamp, time_passed);
+    }
+
+    // (7) Buyer receives the shipment
+    function claimDelivery(uint shipment_id, uint order_id) view  public {
+        require(msg.sender == buyer.addr,
+                "Only buyer");
+        require(shipments[shipment_id].status == ShipmentStatus.DELIVERED,
+                "Shipment not delivered");
+        
+        orders[order_id].status = OrderStatus.CONFIRMED;
+
+        // Hold payout buyer-seller for successful delivery completion
+        // Shipment fee
+        uint seller_payout = shipments[shipment_id].total;
+        managePayout(seller.addr, seller_payout);
+
+        // Hold payout seller-courier for successful delivery completion
+        // Courier fee
+        managePayout(shipments[shipment_id].courier_addr, (int256)calculateCourierFee(order_id));
+
+        emit DeliveryReceived(order_id, buyer.addr);
+    }
+
+    // (7.1) Payment to seller and courier, seller completes order
+    function completeOrder(uint order_id) public {
+        require(msg.sender == seller.addr,
+                "Only seller");
+        require(orders[order_id].status = OrderStatus.CONFIRMED,
+                "Order not yet received by buyer");
+
+        orders[order_id].status = OrderStatus.COMPLETE;
+
+        // Hold payout buyer-seller for successful order completion
+        // Order total
+        uint seller_payout = orders[order_id].total;
+        managePayout(seller.addr, seller_payout);
+
+        emit OrderComplete(order_id, buyer.addr);
     }
 }
