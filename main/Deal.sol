@@ -29,6 +29,8 @@ contract Deal {
     event OrderSent(uint indexed order_id, uint indexed product_id, uint quantity, address buyer);
     // Changes OrderStatus to CONFIRMED
     event OrderConfirmed(uint indexed order_id);
+    // Changes OrderStatus to COMPLETE
+    event OrderComplete(uint indexed order_id, address buyer);
     // Changes InvoiceStatus to UNPAID
     event InvoiceSent(uint indexed invoice_id, uint indexed order_id, address buyer);
     // Changes InvoiceStatus to PAID
@@ -41,7 +43,9 @@ contract Deal {
     event DeliveryTransit(uint indexed shipment_id, uint out_timestamp);
     event DeliveryComplete(uint indexed shipment_id, uint indexed order_id, uint out_timestamp, uint drop_timestamp, uint time_passed);
     event DeliveryReceived(uint indexed order_id, address buyer);
-    event OrderComplete(uint indexed order_id, address buyer);
+    event PaymentReleased(address indexed receiver, uint amount);
+
+    event DisputeOpen(uint indexed order_id, address indexed buyer, DisputeReason reason);
 
 
 /// Data
@@ -163,8 +167,11 @@ contract Deal {
         PENDING,
         // Buyer received from location
         CONFIRMED,
-        // End of flow
+        // Payout managed, after this payment released and it's the end of the main flow
         COMPLETE,
+        // Dispute under review
+        DISPUTED,
+        // After dispute
         CANCELLED
     }
 
@@ -178,6 +185,13 @@ contract Deal {
         uint total;
         // Initialised shipment, that (v1.0) every new order creates. later it will be determined by size of latest unfilled shipment
         Shipment order_shipment;
+
+        // These two vars are 0'd before dispute is open
+        string disputeReason;
+        bool disputed;
+
+        // Prevent multiple payouts
+        bool paid_out;
 
         OrderStatus status;
         bool init;
@@ -204,12 +218,54 @@ contract Deal {
         InvoiceStatus status;
         bool init;
     }
+    
+    // Dispute can be resolved automatically and manually, depends on the DisputeReason
+    enum DisputeType {
+        // Contract resolves
+        AUTOMATIC,
+        // Seller reviews
+        MANUAL
+    }
 
-    // Store relevant data - this part is designed for later versions
+    // Some predefined reasons for dispute - this allows for sorting into manual and automatic
+    enum DisputeReason {
+        NOT_DELIVERED, // auto, courier fault
+        DAMAGED, // auto, seller fault
+        WRONG_PRODUCT, // auto, seller fault
+        RETURN_REQUEST, // auto, return product
+        // General cancelation - result depends on time of dispute opening
+        CANCEL_REQUEST,
+        OTHER // manual
+    }
+
+    enum DisputeStatus {
+        NONE,
+        OPEN,
+        UNDER_REVIEW,
+        RESOLVED
+    }
+
+    // Dispute is opened, reviewed either manually or automatically, resolved (diff logic for types), closed
+    // Disputes can be opened if the order is not completed, completion is end of contract, so after that its final
+    struct Dispute {
+        uint id;
+        uint order_id;
+        uint shipment_id;
+
+        DisputeType disputeType;
+        DisputeReason reason;
+        DisputeStatus status;
+        bool buyerAtFault;
+
+        bool init;
+    }   
+    
+    // Store relevant data - this part is designed for later versions, at the moment only saves one point of data per structure
     mapping(uint => Order) orders;
     mapping(uint => Invoice) invoices;
     mapping(uint => Product) products;
     mapping(uint => Shipment) shipments;
+    mapping(uint => Dispute) disputes;
 
     // Store all courier profiles
     mapping(uint => Courier) couriers;
@@ -227,6 +283,31 @@ contract Deal {
     uint invoiceseq;
     uint productseq;
     uint shipmentseq;
+    uint disputeseq;
+
+/// Modifiers
+
+    modifier onlySeller() {
+        require(msg.sender == seller.addr);
+        _;  // continue executing rest of method body
+    }
+
+    modifier onlyBuyer() {
+        require(msg.sender == buyer.addr);
+        _; 
+    }
+
+    // Checks from registered couriers
+    modifier onlyCourier(uint courier_id) {
+        require(msg.sender == couriers[courier_id].addr);
+        _; 
+    }
+
+    modifier notDisputed(uint order_id) {
+        require(orders[order_id].status != OrderStatus.DISPUTED,
+            "Order is disputed");
+        _;
+    }   
 
 /// Other functions
 
@@ -254,9 +335,9 @@ contract Deal {
     
     // Adds or removes payout from receiving party
     // Amount can be negative
-    function managePayout(address receiver_addr, int256 amount) internal {
+    function distributePayout(address receiver_addr, int256 amount) internal {
         require(payouts[receiver_addr] >= uint(-amount), 
-                "Insufficient payout");
+                "Insufficient receiver balance");
 
         if (amount >= 0) {
             payouts[receiver_addr] += uint(amount);
@@ -414,9 +495,6 @@ contract Deal {
 
         invoices[invoice_id].status = InvoiceStatus.PAID;
 
-        // Add pay buyer-seller for invoice total
-        managePayout(seller.addr, invoices[invoice_id].total);
-
         emit InvoicePaid(invoice_id, msg.value, buyer.addr);
     }
 
@@ -494,20 +572,20 @@ contract Deal {
         // Hold payout buyer-seller for successful delivery completion
         // Shipment fee
         uint seller_payout = shipments[shipment_id].total;
-        managePayout(seller.addr, seller_payout);
+        distributePayout(seller.addr, seller_payout);
 
         // Hold payout seller-courier for successful delivery completion
         // Courier fee
-        managePayout(shipments[shipment_id].courier_addr, (int256)calculateCourierFee(order_id));
+        distributePayout(shipments[shipment_id].courier_addr, (int256)calculateCourierFee(order_id));
 
         emit DeliveryReceived(order_id, buyer.addr);
     }
 
-    // (7.1) Payment to seller and courier, seller completes order
+    // (7.1) Seller confirms order completion
     function completeOrder(uint order_id) public {
         require(msg.sender == seller.addr,
                 "Only seller");
-        require(orders[order_id].status = OrderStatus.CONFIRMED,
+        require(orders[order_id].status == OrderStatus.CONFIRMED,
                 "Order not yet received by buyer");
 
         orders[order_id].status = OrderStatus.COMPLETE;
@@ -515,8 +593,97 @@ contract Deal {
         // Hold payout buyer-seller for successful order completion
         // Order total
         uint seller_payout = orders[order_id].total;
-        managePayout(seller.addr, seller_payout);
+        distributePayout(seller.addr, seller_payout);
 
         emit OrderComplete(order_id, buyer.addr);
+    }
+
+    // (8.) Release payment for one user BY WITHDRAWAL
+    function releasePayment(uint order_id) external notDisputed(order_id){
+        require(orders[order_id].init,
+                "Order does not exist");
+        require(orders[order_id].status == OrderStatus.COMPLETE,
+                "Order has not been received"); // delivered and received
+        // Payment has to not be released yet
+        require(!orders[order_id].paid_out,
+                "Order has already been paid out");
+
+        uint256 amount = payouts[msg.sender];
+        require(amount > 0, 
+                "No payout available");
+
+        payouts[msg.sender] = 0;
+
+        // Transfer eth
+        (bool success, ) = payable(msg.sender).call{value: amount}("");
+
+        require(success, "Payment transfer failed");
+
+        emit PaymentReleased(msg.sender, amount);
+    }
+
+    /// Dispute handling
+
+    // Buyer opens dispute
+    function disputeOrder(uint order_id, DisputeReason reason) external onlyBuyer {
+        require(orders[order_id].status != OrderStatus.DISPUTED,
+                "Already disputed");
+        require(orders[order_id].init, 
+                "Order does not exist");
+        // if already complete (received by buyer), order cannot be disputed
+        require(orders[order_id].status == OrderStatus.COMPLETE,
+                "Order not eligible for dispute");
+
+        orders[order_id].status == OrderStatus.DISPUTED
+
+        disputes[disputeseq].status == DisputeStatus.OPEN;
+        emit DisputeOpen(order_id, buyer.addr, reason);
+        disputeseq++;
+    }
+
+    // Initiates resolution, either automatic or manual
+    function reviewDispute(uint dispute_id) public {
+        require(disputes[dispute_id].init, 
+                "Dispute does not exist");
+        require(disputes[dispute_id].status == DisputeStatus.OPEN, 
+                "Dispute does not exist");
+
+        if (disputes[dispute_id].disputeType == DisputeType.AUTOMATIC) {
+            // Apply automatic resolve rules
+            resolveAutomaticDispute(dispute_id);
+        }
+        else {
+            // Initiate manual review and then resolution by seller
+            disputes[dispute_id].status = DisputeStatus.UNDER_REVIEW;
+        }
+    }
+
+    function resolveAutomaticDispute(uint dispute_id) internal {
+        // Hold payout to buyer
+        // Full refund of order amount
+        managePayout(buyer.addr, int256(orders[disputes[dispute_id].order_id].total));
+
+        dispute = disputes[dispute_id];
+        dispute.status = DisputeStatus.RESOLVED;
+        dispute.fault_addr = address(0);
+
+        emit DisputeResolved(dispute_id, dispute.reason, false);
+    }
+    
+    function resolveManualDispute(uint dispute_id, bool buyerAtFault) external onlySeller {
+        require(disputes[dispute_id].status == DisputeStatus.UNDER_REVIEW,
+                "Dispute not under review");
+
+        if (buyerAtFault) {
+            // Release payment
+        } 
+        else {
+            // Refund buyer
+        }
+
+        dispute.buyerAtFault = buyerAtFault;
+        dispute.status = DisputeStatus.RESOLVED;
+
+        emit DisputeResolved(dispute_id, dispute.reason, buyerAtFault);
     }
 }
