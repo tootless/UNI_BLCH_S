@@ -30,6 +30,8 @@ contract Deal {
     event OrderComplete(uint indexed order_id, address buyer);
     // Changes InvoiceStatus to UNPAID
     event InvoiceSent(uint indexed invoice_id, uint indexed order_id, address buyer);
+    // Cancels order before payment is confirmed
+    event OrderCancelled(uint indexed order_id, address indexed buyer, uint refund_amount);
     // Changes InvoiceStatus to PAID
     event InvoicePaid(uint indexed invoice_id, uint amount, address buyer);
     // Associates Order with Shipment
@@ -264,6 +266,7 @@ contract Deal {
         // Manual review fields
         string additionalInfo;
         string evidenceURI; // a link to images for example
+        bool infoSubmitted;
 
         bool init;
     }   
@@ -280,11 +283,13 @@ contract Deal {
     // This is used to find specific courier by address, e.g. msg.sender
     mapping(address => uint) courier_ids;
 
+    // Better payment resolution
+    mapping(uint => uint) public orderInvoiceId;
+
+    mapping(uint => uint) public orderEscrow;
+
     // Store all payouts (they show where the wei that s.c. holds has to go -> people usually call this balances)
     mapping(address => uint) payouts;
-
-    // Store all parcel box locations
-    
 
     // Sequences aka ids
     uint orderseq;
@@ -422,9 +427,12 @@ contract Deal {
                 "Only buyer");
         require(bytes(additionalInfo).length > 0,
                 "Additional information cannot be empty");
+        require(!d.infoSubmitted, 
+                "Information already submitted");
 
         d.additionalInfo = additionalInfo;
         d.evidenceURI = evidenceURI;
+        d.infoSubmitted = true;
 
         emit DisputeInfoSubmitted(dispute_id);
     }
@@ -507,8 +515,9 @@ contract Deal {
         // Order must be valid and confirmed
         require(orders[order_id].init,
                 "Order does not exist");
-        require(orders[order_id].status == OrderStatus.CONFIRMED,
-                "Order not confirmed");
+        require(orders[order_id].status == OrderStatus.PENDING,
+                "Order not pending");
+        
 
         // Calculate order total + courier fee + shipping fee
         uint courier_fee = orders[order_id].order_shipment.courier_fee;
@@ -518,12 +527,47 @@ contract Deal {
 
         invoices[invoiceseq] = Invoice(invoiceseq, order_id, invoice_total, block.timestamp, block.timestamp + 1 days,
                                        InvoiceStatus.UNPAID, true);
+        orderInvoiceId[order_id] = invoiceseq;
 
         invoiceseq++;
         emit InvoiceSent(invoiceseq, order_id, buyer.addr);
     }
+    // (3.1*) Buyer cancels unconfirmed order
+    function cancelUnconfirmedOrder(uint order_id) external onlyBuyer {
+        Order storage o = orders[order_id];
 
-    // (3.1) Buyer pays invoice -> payment is held by s.c. balance
+        require(o.init, 
+                "Order does not exist");
+        require(o.buyer_addr == msg.sender, 
+                "Not your order");
+        require(o.status == OrderStatus.PENDING,
+                "Order is not pending");
+
+        uint invoice_id = orderInvoiceId[order_id];
+        Invoice storage invoice = invoices[invoice_id];
+
+        require(invoice.init, "Invoice does not exist");
+        require(invoice.status == InvoiceStatus.PAID,
+                "Invoice has not been paid");
+
+        uint full_refund = orderEscrow[order_id];
+        require(full_refund == invoice.total,
+                "Incorrect refund amount");
+
+        o.status = OrderStatus.CANCELLED;
+        invoice.status = InvoiceStatus.CANCELLED;
+        orderEscrow[order_id] = 0;
+
+        // Refund buyer
+        (bool success, ) = payable(msg.sender).call{value: full_refund}("");
+
+        require(success, 
+                "Refund transfer failed");
+
+        emit OrderCancelled(order_id, msg.sender, full_refund);
+    }
+
+    // (3.1) Buyer pays invoice -> payment is held
     function payInvoice(uint invoice_id) payable public {
         require(msg.sender == buyer.addr,
                 "msg.sender must be buyer");
@@ -534,7 +578,12 @@ contract Deal {
         require(invoices[invoice_id].status == InvoiceStatus.UNPAID,
                 "Invoice already paid or unavailable");
 
+        uint order_id = invoices[invoice_id].order_id;
+        require(orders[order_id].status == OrderStatus.PENDING,
+                "Order is not pending");
+
         invoices[invoice_id].status = InvoiceStatus.PAID;
+        orderEscrow[order_id] += msg.value;
 
         emit InvoicePaid(invoice_id, msg.value, buyer.addr);
     }
@@ -663,6 +712,8 @@ contract Deal {
         require(success, 
                 "Payment transfer failed");
 
+        orders[order_id].paid_out = true;
+
         emit PaymentReleased(msg.sender, amount);
     }
 
@@ -680,7 +731,7 @@ contract Deal {
 
         disputes[disputeseq] = Dispute(disputeseq, order_id, shipment_id, 
                                         DisputeType.NONE, reason, DisputeStatus.OPEN,
-                                        "", "", true);
+                                        "", "", false, true);
 
         emit DisputeOpen(order_id, buyer.addr, reason);
         disputeseq++;
