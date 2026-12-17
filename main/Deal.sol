@@ -45,7 +45,9 @@ contract Deal {
     event DisputeOpen(uint indexed order_id, address indexed buyer, DisputeReason reason);
     // End of Dispute handling
     // fault_addr is the person whose payout gets decreased
-    event DisputeResolved(uint indexed dispute_id, DisputeReason reason, address fault_addr);
+    event DisputeResolved(uint indexed dispute_id, DisputeReason reason);
+    // Buyer inputs additional info for manual review
+    event DisputeInfoSubmitted(uint indexed dispute_id);
 
 /// Data
 
@@ -258,8 +260,10 @@ contract Deal {
         DisputeType disputeType;
         DisputeReason reason;
         DisputeStatus status;
-        // Address of the faulty party, e.g. if it's courier fault, this will be courier address
-        address fault_addr;
+
+        // Manual review fields
+        string additionalInfo;
+        string evidenceURI; // a link to images for example
 
         bool init;
     }   
@@ -404,6 +408,25 @@ contract Deal {
 
 
         return false;
+    }
+
+    // For manual review, buyer submits additional information in the form of an explanation and any images if can provide
+    function submitDisputeInfo(uint dispute_id,string calldata additionalInfo, string calldata evidenceURI) external {
+        Dispute storage d = disputes[dispute_id];
+
+        require(d.init, 
+                "Dispute does not exist");
+        require(d.status == DisputeStatus.UNDER_REVIEW,
+                "Dispute is not under review");
+        require(msg.sender == orders[d.order_id].buyer_addr,
+                "Only buyer");
+        require(bytes(additionalInfo).length > 0,
+                "Additional information cannot be empty");
+
+        d.additionalInfo = additionalInfo;
+        d.evidenceURI = evidenceURI;
+
+        emit DisputeInfoSubmitted(dispute_id);
     }
 
 /// Sequence functions, markings "(1)", "(2)", ... represent the sequence of order fulfillment flow
@@ -657,7 +680,7 @@ contract Deal {
 
         disputes[disputeseq] = Dispute(disputeseq, order_id, shipment_id, 
                                         DisputeType.NONE, reason, DisputeStatus.OPEN,
-                                        address(0), true);
+                                        "", "", true);
 
         emit DisputeOpen(order_id, buyer.addr, reason);
         disputeseq++;
@@ -675,70 +698,71 @@ contract Deal {
         // Assign dispute type
         if(d.reason == DisputeReason.NOT_DELIVERED){ // full refund, deduct courierpay
             d.disputeType = DisputeType.AUTOMATIC; 
-            // courier addr
-            d.fault_addr =  orders[disputes[dispute_id].order_id].order_shipment.courier_addr;
         }
-        else if(d.reason == DisputeReason.DAMAGED // full refund
-             || d.reason == DisputeReason.WRONG_PRODUCT // full refund
-             || d.reason == DisputeReason.CANCEL_REQUEST) // full or partial refund
-            { 
+        else if(d.reason == DisputeReason.CANCEL_REQUEST){ // full or partial refund 
             d.disputeType = DisputeType.AUTOMATIC; 
-            d.fault_addr = seller.addr;
         }
-        else if(d.reason == DisputeReason.OTHER){
+        else if(d.reason == DisputeReason.OTHER
+                || d.reason == DisputeReason.DAMAGED // full refund
+                || d.reason == DisputeReason.WRONG_PRODUCT) // full refund
+                {
             d.disputeType = DisputeType.MANUAL; 
-            d.fault_addr = address(0);
         }
-        
         // Go to resolution logic
-        if (disputes[dispute_id].disputeType == DisputeType.AUTOMATIC) {
+        if (d.disputeType == DisputeType.AUTOMATIC) {
             // Apply automatic resolve rules
             resolveAutomaticDispute(dispute_id);
         }
         else {
-            disputes[dispute_id].status = DisputeStatus.UNDER_REVIEW;
+            d.status = DisputeStatus.UNDER_REVIEW;
             // Call resolveManualDispute()
         }
     }
 
     // Manages payouts for all types of automatic disputes
-    // Only works if the important payouts have been distributed correctly
+    // Only works if the important payouts have been distributed correctly, otherwise breaks
     function resolveAutomaticDispute(uint dispute_id) internal {
-        require(disputes[dispute_id].status == DisputeStatus.OPEN,
+        Dispute storage d = disputes[dispute_id];
+
+        require(d.status == DisputeStatus.OPEN,
             "Dispute not open"
         );
 
-        Dispute storage d = disputes[dispute_id];
-
         uint order_id = d.order_id;
         address buyer_addr = orders[order_id].buyer_addr;
-        address fault_addr = d.fault_addr;
+        address courier_addr = orders[order_id].order_shipment.courier_addr;
 
-        // Fault is courier's
+        // Courier fee
+        uint courier_fee_refund = orders[order_id].order_shipment.courier_fee;
+        // Order total + shipping fee
+        uint seller_fees_refund = orders[order_id].total + orders[order_id].order_shipment.total;
+
+        // Fault is courier's, Full refund
         if (d.reason == DisputeReason.NOT_DELIVERED) {
-            // Courier fee
-            uint courier_refund = orders[order_id].order_shipment.courier_fee;
-            // Order total + shipping fee
-            uint seller_refund = orders[order_id].total + orders[order_id].order_shipment.total;
-
             // Courier -> Buyer
-            distributePayout(fault_addr, buyer_addr, int256(courier_refund));
+            distributePayout(courier_addr, buyer_addr, int256(courier_fee_refund));
             
             // Seller -> Buyer
-            distributePayout(seller.addr, buyer_addr, int256(seller_refund));
+            distributePayout(seller.addr, buyer_addr, int256(seller_fees_refund));
         } 
-        // Fault is seller's
-        else if (d.reason == DisputeReason.DAMAGED || d.reason == DisputeReason.WRONG_PRODUCT) {
-            // Order total + courier fee + shipping fee
-            uint seller_refund = orders[order_id].total + orders[order_id].order_shipment.courier_fee + orders[order_id].order_shipment.total;
 
-            // Seller -> Buyer
-            distributePayout(fault_addr, buyer_addr, int256(seller_refund));
-        }
+        // // Fault is seller's, Full refund
+        // else if (d.reason == DisputeReason.DAMAGED || d.reason == DisputeReason.WRONG_PRODUCT) {
+        //     // Order total + shipping fee
+        //     uint seller_refund = orders[order_id].total + orders[order_id].order_shipment.total;
+        //     // Courier fee
+        //     uint courier_refund = orders[order_id].order_shipment.courier_fee;
+
+        //     // Seller -> Buyer
+        //     distributePayout(fault_addr, buyer_addr, int256(seller_refund));
+        //     // Courier -> Buyer
+        //     distributePayout(, buyer_addr, int256(seller_refund));
+        // }
+
         // Fault is seller's
         else if (d.reason == DisputeReason.CANCEL_REQUEST) {
             // If shipment status is delivering or ASSIGNED, DELIVERING, buyer_refund is 
-            // DELIVERING, DELIVERED, then buyer gets refunded order total, but seller keeps courier fee
+            // DELIVERING, DELIVERED, then buyer gets refunded order total, but seller keeps shipment fee, courier keeps courier fee
             // Otherwise, buyer gets full refund
 
             // Delivery started/in process/done - shipment fee not refunded
@@ -746,40 +770,56 @@ contract Deal {
                || orders[order_id].order_shipment.status == ShipmentStatus.DELIVERING
                || orders[order_id].order_shipment.status == ShipmentStatus.DELIVERED)
                {
-                // Order total + courier fee
-                uint buyer_refund = orders[order_id].total + orders[order_id].order_shipment.courier_fee;
+                // Order total
+                uint order_total_refund = orders[order_id].total;
 
                 // Seller -> Buyer
-                distributePayout(fault_addr, buyer_addr, int256(buyer_refund));
+                distributePayout(seller.addr, buyer_addr, int256(order_total_refund));
                }
+               // Full refund otherwise
             else{
-                // Order total + courier fee + shipment_fee
-                uint buyer_refund = orders[order_id].total + orders[order_id].order_shipment.courier_fee + orders[order_id].order_shipment.total;
-
                 // Seller -> Buyer
-                distributePayout(fault_addr, buyer_addr, int256(buyer_refund));
+                distributePayout(seller.addr, buyer_addr, int256(seller_fees_refund));
+
+                // Courier -> Buyer
+                distributePayout(courier_addr, buyer_addr, int256(courier_fee_refund));
             }
         }
 
-        // Save and reset dispute fields
-        DisputeReason r = d.reason;
-        address f = d.fault_addr;
-
         d.status = DisputeStatus.RESOLVED;
-        d.fault_addr = address(0);
-
-        emit DisputeResolved(dispute_id, r, f);
+        
+        emit DisputeResolved(dispute_id, d.reason);
     }
 
-    function resolveManualDispute(uint dispute_id) external onlySeller {
-        require(disputes[dispute_id].status == DisputeStatus.UNDER_REVIEW,
-                "Dispute not under review");
-        require(msg.sender == seller.addr,
+    // Seller chooses to approve or deny refund based on additional info, images, sent by the buyer
+    function resolveManualDispute(uint dispute_id, bool approveRefund) external {
+        require(msg.sender == seller.addr, 
                 "Only seller");
 
-        
-        //d.status = DisputeStatus.RESOLVED;
+        Dispute storage d = disputes[dispute_id];
 
-        //emit DisputeResolved(dispute_id, d.reason, d.fault_addr);
+        require(d.init, 
+                "Dispute does not exist");
+        require(d.status == DisputeStatus.UNDER_REVIEW,
+                "Dispute is not under review");
+        require(bytes(d.additionalInfo).length > 0,
+                "Buyer has not submitted additional information");
+
+        uint order_id = d.order_id;
+        address buyer_addr = orders[order_id].buyer_addr;
+
+        // Full refund
+        if (approveRefund) {
+            uint seller_fees_refund = orders[order_id].total + orders[order_id].order_shipment.total;
+            uint courier_fee_refund = orders[order_id].order_shipment.courier_fee;
+            // Seller -> Buyer
+            distributePayout(seller.addr,buyer_addr,int256(seller_fees_refund));
+            // Courier -> Buyer
+            distributePayout(seller.addr,buyer_addr,int256(courier_fee_refund));
+        }
+
+        d.status = DisputeStatus.RESOLVED;
+
+        emit DisputeResolved(dispute_id, d.reason);
     }
 }
