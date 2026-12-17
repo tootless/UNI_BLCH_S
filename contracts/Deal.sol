@@ -301,6 +301,80 @@ contract Deal {
     uint disputeseq;
     uint courierseq;
 
+/// View functions
+
+function getProduct(uint productId) external view returns (
+    uint id,
+    string memory name,
+    uint stock,
+    uint price,
+    bool init
+) {
+    Product storage p = products[productId];
+    return (p.id, p.name, p.stock, p.price, p.init);
+}
+
+function getOrder(uint orderId) external view returns (
+    uint id,
+    address buyerAddr,
+    uint productId,
+    uint quantity,
+    uint total,
+    uint status,
+    bool init,
+    uint shipmentId,
+    address courierAddr,
+    uint shippingFee,
+    uint courierFee,
+    uint shipmentStatus
+) {
+    Order storage o = orders[orderId];
+    Shipment storage s = shipments[o.order_shipment.shipment_id];
+
+    return (
+        o.order_id,
+        o.buyer_addr,
+        o.product_id,
+        o.quantity,
+        o.total,
+        uint(o.status),
+        o.init,
+        o.order_shipment.shipment_id,
+        s.courier_addr,
+        o.order_shipment.total,
+        o.order_shipment.courier_fee,
+        uint(s.status)
+    );
+}
+
+function getInvoice(uint invoiceId) external view returns (
+    uint id,
+    uint orderId,
+    uint total,
+    uint status,
+    bool init
+) {
+    Invoice storage i = invoices[invoiceId];
+
+    return (
+        i.invoice_id,
+        i.order_id,
+        i.total,
+        uint(i.status),
+        i.init
+    );
+}
+
+function getCounters() external view returns (
+    uint productCount,
+    uint orderCount,
+    uint invoiceCount,
+    uint shipmentCount
+) {
+    return (productseq, orderseq, invoiceseq, shipmentseq);
+}
+
+
 /// Modifiers
 
     modifier onlySeller() {
