@@ -290,6 +290,9 @@ contract Deal {
     mapping(uint => uint) public orderEscrow;
     mapping(uint => bool) public payoutsAllocated;
 
+    // Because withdrawal system for both buyer and courier
+    mapping(uint => mapping(address => bool)) public orderPaidOut;
+
     // Store all payouts (they show where the wei that s.c. holds has to go -> people usually call this balances)
     mapping(address => uint) payouts;
 
@@ -299,6 +302,7 @@ contract Deal {
     uint productseq;
     uint shipmentseq;
     uint disputeseq;
+    uint courierseq;
 
 /// Modifiers
 
@@ -330,8 +334,16 @@ contract Deal {
 
     }
 
-    function registerCourier() public {
+    // Seller registers a Courier account
+    function registerCourier(address courier_addr, string memory courier_name, CourierElligibility eligibility) public onlySeller {
+        require(courier_addr != address(0), 
+                "Invalid courier address");
+        require(!couriers[courierseq].init, 
+                "Courier already exists");
 
+        couriers[courierseq] = Courier(courier_addr, courier_name,eligibility, true);
+        courier_ids[courier_addr] = courierseq;
+        courierseq++;
     }
 
     function getDeliveryType() public view returns (DeliveryType){
@@ -343,14 +355,13 @@ contract Deal {
     // Amount can be negative
     // Amount must be converted to (int256) when using function, payouts are uint as well so no worries
     function distributePayout(address sender_addr, address receiver_addr, int256 amount) internal {
-        require(payouts[receiver_addr] >= uint(-amount), 
-                "Insufficient receiver balance");
+        require(amount != type(int256).min, 
+                "Invalid amount");
 
         // Sender -> receiver
         if (amount > 0) {
             uint256 value = uint256(amount);
-            require(contract_addr.balance >= value,
-                    "Insufficient contract balance");
+
             require(payouts[sender_addr] >= value,
                     "Insufficient sender balance");
 
@@ -360,10 +371,9 @@ contract Deal {
         // Receiver -> sender
         else if (amount < 0) {
             uint256 value = uint256(-amount);
-            require(contract_addr.balance >= value,
-                    "Insufficient contract balance");
+
             require(payouts[receiver_addr] >= value,
-                    "Insufficient receiver payout");
+                    "Insufficient receiver balance");
 
             payouts[receiver_addr] -= value;
             payouts[sender_addr] += value;
@@ -437,10 +447,9 @@ contract Deal {
     // B2C: must be a location that corresponds to one of the parcel boxes
     // B2B: must be a location that does not correspond to any parcel box 
     //      must be within a 20000 meter radius of any parcel box - not v1.0
-    function isValidLocation(uint order_id, Location memory chosen_location) internal view returns (bool) {
-
-
-        return false;
+    function isValidLocation(uint order_id, Location memory chosen_location) internal pure returns (bool) {
+        // temporary
+        return chosen_location.init;
     }
 
     // For manual review, buyer submits additional information in the form of an explanation and any images if can provide
@@ -495,6 +504,13 @@ contract Deal {
     function sendOrder(uint product_id, uint quantity, Location memory chosen_location) public {
         require(msg.sender == buyer.addr,
                 "Only buyer can place order");
+        // Check product stock rules
+        require(products[product_id].init, 
+                "Product unavailable");
+        require(quantity > 0, 
+                "Quantity chosen must be more than zero");
+        require(products[product_id].stock >= quantity, 
+                "Not enough stock");
         // Check if location is valid according to rules
         require(isValidLocation(orderseq, chosen_location),
                 "Location is not valid for this buyer");
@@ -517,28 +533,36 @@ contract Deal {
         emit OrderSent(orderseq, product_id, quantity, buyer.addr);
     }
 
-    // (2.1) Seller confirms order, serves as a notification
+    // (2.1) Seller confirms order and non-courier payouts are assigned from the escrow balance
     function confirmOrder(uint product_id, uint order_id) public {
         require(msg.sender == seller.addr);
 
+        Order storage o = orders[order_id];
+        require(o.init, "Order does not exist");
+        require(o.status == OrderStatus.PENDING, "Order not pending");
+        require(o.product_id == product_id, "Incorrect product");
+
         uint invoice_id = orderInvoiceId[order_id];
-        require(invoices[invoice_id].status == InvoiceStatus.PAID,
-                "Order has not been paid");
+        Invoice storage invoice = invoices[invoice_id];
 
-        // Check product stock rules
-        require(products[product_id].init, 
-                "Product unavailable");
-        require(orders[order_id].quantity > 0, 
-                "Quantity chosen must be more than zero");
-        require(products[product_id].stock >= orders[order_id].quantity, 
-                "Not enough stock");
+        require(invoice.init, "Invoice does not exist");
+        require(invoice.order_id == order_id, "Incorrect invoice");
+        require(invoice.status == InvoiceStatus.PAID, "Order has not been paid");
+        
+        // Reallocate payments to payouts
+        uint seller_amount = o.total + o.order_shipment.total;
+        uint courier_amount = o.order_shipment.courier_fee;
+        require(orderEscrow[order_id] == seller_amount + courier_amount,
+                "Incorrect escrow balance");
+        
+        // Now confirm, stock, payout and state changes
+        products[product_id].stock -= o.quantity;
 
-        // Order must be valid and pending
-        require(orders[order_id].init);
-        require(orders[order_id].status == OrderStatus.PENDING);
+        // Courier not assigned yet, just transfer order total and shipment price
+        payouts[seller.addr] += seller_amount;
+        orderEscrow[order_id] -= seller_amount;
 
-        orders[order_id].status = OrderStatus.CONFIRMED;
-        reallocatePayouts(order_id);
+        o.status = OrderStatus.CONFIRMED;
 
         emit OrderConfirmed(order_id);
     }
@@ -564,8 +588,8 @@ contract Deal {
                                        InvoiceStatus.UNPAID, true);
         orderInvoiceId[order_id] = invoiceseq;
 
-        invoiceseq++;
         emit InvoiceSent(invoiceseq, order_id, buyer.addr);
+        invoiceseq++;
     }
     // (3.1*) Buyer cancels unconfirmed order
     function cancelUnconfirmedOrder(uint order_id) external onlyBuyer {
@@ -627,21 +651,29 @@ contract Deal {
 
     // (5) Seller lists Courier job
     function listJob(uint shipment_id, uint order_id) public {
-        require(msg.sender == seller.addr, 
-                "Only seller");
-        require(shipments[shipment_id].init, 
-                "Shipment does not exist");
+        require(shipments[shipment_id].init, "Shipment does not exist");
+        require(orders[order_id].init, "Order does not exist");
+        require(orders[order_id].status == OrderStatus.CONFIRMED,
+                "Order is not confirmed");
+        require(shipments[shipment_id].order_id == order_id,
+                "Incorrect shipment");
+
+        require(shipments[shipment_id].status == ShipmentStatus.PENDING,
+                "Shipment is not pending");
         
         shipments[shipment_id].status = ShipmentStatus.LISTED;
-        shipments[shipment_id].order_id = order_id;
+
         // Await Courier's response here
         emit JobListed(shipment_id);
     }
 
-    // (5.1) Courier claims job (if is elligible) and is assigned to a shipment
+    // (5.1) Courier claims job (if is elligible) and is assigned to a shipment, plus escrow transferred to courier payout
     function assignCourier(uint shipment_id) public {
-        require(shipments[shipment_id].status == ShipmentStatus.LISTED,
-                "Job unavailable");
+        Shipment storage s = shipments[shipment_id];
+
+        require(s.init, "Shipment does not exist");
+        require(s.status == ShipmentStatus.LISTED, "Job unavailable");
+
         // Find which courier is calling
         uint courier_id = courier_ids[msg.sender];
 
@@ -651,11 +683,23 @@ contract Deal {
         require(isElligibleCourier(courier_id),
                 "Courier not elligible");
 
-        // Assign the courier and change shipment status
-        shipments[shipment_id].courier_addr = couriers[courier_id].addr;
-        shipments[shipment_id].status = ShipmentStatus.ASSIGNED;
+        uint order_id = s.order_id;
+        uint courier_fee = s.courier_fee;
 
-        
+        require(orders[order_id].status == OrderStatus.CONFIRMED,
+                "Order is not confirmed");
+        require(orderEscrow[order_id] == courier_fee,
+                "Incorrect courier escrow");
+
+        // Assign the courier and change shipment status, plus update shipment in order
+        s.courier_addr = msg.sender;
+        s.status = ShipmentStatus.ASSIGNED;
+        orders[order_id].order_shipment.courier_addr = msg.sender;
+        orders[order_id].order_shipment.status = ShipmentStatus.ASSIGNED;
+
+        payouts[msg.sender] += courier_fee;
+        orderEscrow[order_id] = 0;
+
         emit JobClaimed(shipment_id);
     }
 
@@ -697,7 +741,7 @@ contract Deal {
         require(shipments[shipment_id].status == ShipmentStatus.DELIVERED,
                 "Shipment not delivered");
         
-        orders[order_id].status = OrderStatus.CONFIRMED;
+        orders[order_id].status = OrderStatus.DELIVERED;
 
         emit DeliveryReceived(order_id, buyer.addr);
     }
@@ -714,28 +758,28 @@ contract Deal {
         emit OrderComplete(order_id, buyer.addr);
     }
 
-    // (8. and after dispute) Release payment for one user BY WITHDRAWAL
+    // (8.) Release payment for one user BY WITHDRAWAL
     function releasePayment(uint order_id) external notDisputed(order_id){
         require(orders[order_id].init,
                 "Order does not exist");
         require(orders[order_id].status == OrderStatus.COMPLETE,
                 "Order has not been received"); // delivered and received
-        // Payment has to not be released yet
-        require(!orders[order_id].paid_out,
-                "Order has already been paid out");
+        // Payment has to not be released yet for this user
+        require(!orderPaidOut[order_id][msg.sender],
+                "Order has already been paid out by this user");
 
         uint256 amount = payouts[msg.sender];
         require(amount > 0, 
                 "No payout available");
+
         // Reentrancy 
+        orderPaidOut[order_id][msg.sender] = true;
         payouts[msg.sender] = 0;
 
         // Transfer eth
         (bool success, ) = payable(msg.sender).call{value: amount}("");
         require(success, 
                 "Payment transfer failed");
-
-        orders[order_id].paid_out = true;
 
         emit PaymentReleased(msg.sender, amount);
     }
@@ -748,6 +792,8 @@ contract Deal {
                 "Already disputed");
         require(orders[order_id].init, 
                 "Order does not exist");
+        require(orders[order_id].order_shipment.courier_addr != address(0),
+                "Courier not assigned");
 
         orders[order_id].status = OrderStatus.DISPUTED;
         uint shipment_id = orders[order_id].order_shipment.shipment_id;
@@ -889,7 +935,7 @@ contract Deal {
             // Seller -> Buyer
             distributePayout(seller.addr,buyer_addr,int256(seller_fees_refund));
             // Courier -> Buyer
-            distributePayout(seller.addr,buyer_addr,int256(courier_fee_refund));
+            distributePayout(orders[order_id].order_shipment.courier_addr,buyer_addr,int256(courier_fee_refund));
         }
 
         d.status = DisputeStatus.RESOLVED;
