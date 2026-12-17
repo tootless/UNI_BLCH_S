@@ -4,10 +4,12 @@ Reikia `node.js`
 # Paleidimas
 Komandas rasyti sio projekto (idiegto pas jus) pagrindineje direktorijoje
 
+## Lokaliame testavimo tinkle, naudojant MetaMask paskyra
+
 (1.)
-## Kompiliuoti ir idiegti
+## Kompiliuoti ir idiegti lokaliame tinkle
 `npx hardhat compile`
-`npx hardhat run scripts/deploy.ts`
+`npx hardhat run scripts/Deploy.ts`
 
 ## Local network
 
@@ -17,10 +19,17 @@ Komandas rasyti sio projekto (idiegto pas jus) pagrindineje direktorijoje
 ### (3.) Terminalas 2:
 `npx hardhat compile`
 
-(4.)
-`node --test test/deal.test.js`
+# DApp architektura
+- Statinis smart contract adresas + ABI
 
-# Smart Contract - B2C and B2B order fulfillment
+## Technologijos
+
+- React + TypeScript + Vite – vartotojo sąsaja.
+- ethers.js – ryšiui su smart contract (Deal.sol).
+- MetaMask – piniginės prijungimui ir operacijų pasirašymui.
+- Hardhat – lokaliam tinklui.
+
+# Smart Contract - B2C and B2B order fulfillment - v0.1
 `Deal.sol`
 
 ## Svarbus strukturiniai dalykai

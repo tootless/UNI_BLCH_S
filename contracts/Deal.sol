@@ -567,8 +567,8 @@ function getCounters() external view returns (
 
         products[productseq] = Product(productseq, product_name, product_stock, product_price, true);
 
-        productseq++;
         emit ProductListed(productseq, product_name, product_stock, product_price);
+        productseq++;
     }
     
     // (2) Buyer places an order, initialises new shipment
@@ -598,10 +598,10 @@ function getCounters() external view returns (
         orders[orderseq] = Order(orderseq, buyer.addr, product_id, quantity, order_total, order_shipment, 
                                  DisputeReason.NONE, false, false, 
                                  OrderStatus.PENDING, true);
-        orderseq++;
-        shipmentseq++;
 
         emit OrderSent(orderseq, product_id, quantity, buyer.addr);
+        orderseq++;
+        shipmentseq++;
     }
 
     // (2.1) Seller confirms order and non-courier payouts are assigned from the escrow balance
@@ -750,6 +750,8 @@ function getCounters() external view returns (
 
         require(couriers[courier_id].init, 
                 "Courier not registered or caller is not courier");
+        require(couriers[courier_id].addr == msg.sender,
+                "Caller is not this courier");
         // Check CourierElligibility
         require(isElligibleCourier(courier_id),
                 "Courier not elligible");
