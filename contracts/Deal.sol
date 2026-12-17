@@ -15,9 +15,6 @@ contract Deal {
     Seller public seller;
     Buyer public buyer;
 
-    // Freeze payouts when dispute is open
-    bool public payoutsFrozen = false;
-
 /// Events 
     
     // For every listProduct()
@@ -294,7 +291,7 @@ contract Deal {
     mapping(uint => mapping(address => bool)) public orderPaidOut;
 
     // Store all payouts (they show where the wei that s.c. holds has to go -> people usually call this balances)
-    mapping(address => uint) payouts;
+    mapping(address => uint) public payouts;
 
     // Sequences aka ids
     uint orderseq;
