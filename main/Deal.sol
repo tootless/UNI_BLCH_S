@@ -237,7 +237,6 @@ contract Deal {
         NOT_DELIVERED, // auto, courier fault, full refund
         DAMAGED, // auto, seller fault, full refund
         WRONG_PRODUCT, // auto, seller fault, full refund
-        RETURN_REQUEST, // auto, return product
         // General cancelation - result depends on time of dispute opening
         CANCEL_REQUEST,
         OTHER // manual
@@ -663,10 +662,6 @@ contract Deal {
                 "Already disputed");
         require(orders[order_id].init, 
                 "Order does not exist");
-        // Order cannot be returned if shipment has not been received by buyer
-        if(reason == DisputeReason.RETURN_REQUEST){
-            require(orders[order_id].order_shipment.status == ShipmentStatus.RECEIVED);
-        }
 
         orders[order_id].status = OrderStatus.DISPUTED;
 
@@ -695,8 +690,7 @@ contract Deal {
         }
         else if(d.reason == DisputeReason.DAMAGED // full refund
              || d.reason == DisputeReason.WRONG_PRODUCT // full refund
-             || d.reason == DisputeReason.CANCEL_REQUEST // full or partial refund
-             || d.reason == DisputeReason.RETURN_REQUEST) // full refund, take back product, add courier pay
+             || d.reason == DisputeReason.CANCEL_REQUEST) // full or partial refund
             { 
             d.disputeType = DisputeType.AUTOMATIC; 
             d.fault_addr = seller.addr;
@@ -752,18 +746,30 @@ contract Deal {
             // Seller -> Buyer
             distributePayout(fault_addr, buyer_addr, (int256)seller_refund);
         }
-        // Fault is buyer's
-        // Also initiates return process
-        else if (d.reason == DisputeReason.RETURN_REQUEST) {
-            // Order total + courier fee + shipping fee
-            uint buyer_refund
-            // Refund after product return is confirmed
-            // Do not refund immediately before the return
-            // Initiate return process here
-        } 
+        // Fault is seller's
         else if (d.reason == DisputeReason.CANCEL_REQUEST) {
-            // Apply cancellation/refund rules.
-            // Calculate full or partial refund here.
+            // If shipment status is delivering or ASSIGNED, DELIVERING, buyer_refund is 
+            // DELIVERING, DELIVERED, then buyer gets refunded order total, but seller keeps courier fee
+            // Otherwise, buyer gets full refund
+
+            // Delivery started/in process/done - shipment fee not refunded
+            if(orders[order_id].order_shipment.status == ShipmentStatus.ASSIGNED
+               || orders[order_id].order_shipment.status == ShipmentStatus.DELIVERING
+               || orders[order_id].order_shipment.status == ShipmentStatus.DELIVERED)
+               {
+                // Order total + courier fee
+                uint buyer_refund = orders[order_id].total + orders[order_id].order_shipment.courier_fee;
+
+                // Seller -> Buyer
+                distributePayout(fault_addr, buyer_addr, (int256)buyer_refund);
+               }
+            else{
+                // Order total + courier fee + shipment_fee
+                uint buyer_refund = orders[order_id].total + orders[order_id].order_shipment.courier_fee + orders[order_id].order_shipment.total;
+
+                // Seller -> Buyer
+                distributePayout(fault_addr, buyer_addr, (int256)buyer_refund);
+            }
         }
 
         // Save and reset dispute fields
