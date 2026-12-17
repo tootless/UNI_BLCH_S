@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { BrowserProvider, Contract, formatEther, getAddress } from "ethers";
 import DealArtifact from "./abi/Deal.json";
 import "./App.css";
@@ -41,131 +41,145 @@ function App() {
   const [additionalInfo, setAdditionalInfo] = useState("");
   const [evidenceURI, setEvidenceURI] = useState("");
 
-  
 
-async function connectWallet() {
-  try {
-    if (!window.ethereum) {
-      throw new Error("Pirmiausia įsidiekite MetaMask.");
-    }
-
-    if (!DEAL_ADDRESS) {
-      throw new Error("Trūksta VITE_DEAL_ADDRESS .env faile.");
-    }
-
-    // Patikriname, ar tai tikras Ethereum adresas
-    let contractAddress: string;
+  const updateWallet = useCallback(async (address: string) => {
+    if (!window.ethereum || !DEAL_ADDRESS) return;
 
     try {
-      const rawAddress = DEAL_ADDRESS.trim();
+      const provider = new BrowserProvider(window.ethereum);
+      const network = await provider.getNetwork();
 
-      if (!/^0x[0-9a-fA-F]{40}$/.test(rawAddress)) {
-        throw new Error("Adresas turi būti 0x ir 40 simbolių.");
+      if (network.chainId !== 31337n) {
+        setMessage("Prijunkite MetaMask prie Hardhat Local tinklo.");
+        return;
       }
 
-      contractAddress = getAddress(rawAddress.toLowerCase());
+      const signer = await provider.getSigner(address);
+      const instance = new Contract(DEAL_ADDRESS, ABI, signer);
 
-    } catch {
-      throw new Error(
-        "Neteisingas sutarties adresas. Patikrinkite VITE_DEAL_ADDRESS formatą."
+      const sellerData = await instance.seller();
+      const buyerData = await instance.buyer();
+
+      let detectedRole: Role = "other";
+
+      if (address.toLowerCase() === sellerData[0].toLowerCase()) {
+        detectedRole = "seller";
+      } else if (address.toLowerCase() === buyerData[0].toLowerCase()) {
+        detectedRole = "buyer";
+      }
+
+      setAccount(address);
+      setRole(detectedRole);
+      setContract(instance);
+      setMessage(
+        detectedRole === "seller"
+          ? "Prisijungė pardavėjas."
+          : detectedRole === "buyer"
+          ? "Prisijungė pirkėjas."
+          : "Prisijungė kitas adresas (galimai kurjeris)."
       );
+
+      await loadData(instance);
+    } catch (error: any) {
+      console.error(error);
+      setMessage(error.shortMessage || error.message || "Nepavyko atnaujinti paskyros.");
     }
+  }, []);
 
-    // Perjungiame į Hardhat Local
+  useEffect(() => {
+    if (!window.ethereum) return;
+
+    const handleAccountsChanged = (accounts: string[]) => {
+      if (!accounts || accounts.length === 0) {
+        setAccount("");
+        setRole("other");
+        setContract(null);
+        setProducts([]);
+        setOrders([]);
+        setInvoices([]);
+        setMessage("MetaMask piniginė atjungta.");
+        return;
+      }
+
+      void updateWallet(accounts[0]);
+    };
+
+    window.ethereum.on("accountsChanged", handleAccountsChanged);
+
+    return () => {
+      window.ethereum?.removeListener(
+        "accountsChanged",
+        handleAccountsChanged
+      );
+    };
+  }, [updateWallet]);
+
+
+  async function connectWallet() {
     try {
-      await window.ethereum.request({
-        method: "wallet_switchEthereumChain",
-        params: [{ chainId: "0x7a69" }], //31337 hex
-      });
-    } catch (switchError: any) {
-      if (switchError.code === 4902) {
-        await window.ethereum.request({
-          method: "wallet_addEthereumChain",
-          params: [{
-            chainId: "0x7a69",
-            chainName: "Hardhat Local",
-            nativeCurrency: {
-              name: "Ether",
-              symbol: "ETH",
-              decimals: 18,
-            },
-            rpcUrls: ["http://127.0.0.1:8545"],
-          }],
-        });
+      if (!window.ethereum) {
+        throw new Error("Pirmiausia įsidiekite MetaMask.");
+      }
 
-        // Po pridėjimo dar kartą pasirenkame tinklą
+      if (!DEAL_ADDRESS) {
+        throw new Error("Trūksta VITE_DEAL_ADDRESS .env faile.");
+      }
+
+      const rawAddress = DEAL_ADDRESS.trim();
+
+      if (!/^0x[0-9a-fA-F]{40}$/.test(rawAddress.toLowerCase())) {
+        throw new Error("Neteisingas sutarties adresas.");
+      }
+
+      const contractAddress = getAddress(rawAddress);
+
+      try {
         await window.ethereum.request({
           method: "wallet_switchEthereumChain",
           params: [{ chainId: "0x7a69" }],
         });
-      } else {
-        throw switchError;
+      } catch (error: any) {
+        if (error.code === 4902) {
+          await window.ethereum.request({
+            method: "wallet_addEthereumChain",
+            params: [{
+              chainId: "0x7a69",
+              chainName: "Hardhat Local",
+              nativeCurrency: {
+                name: "Ether",
+                symbol: "ETH",
+                decimals: 18,
+              },
+              rpcUrls: ["http://127.0.0.1:8545"],
+            }],
+          });
+        } else {
+          throw error;
+        }
       }
+
+      const accounts = await window.ethereum.request({
+        method: "eth_requestAccounts",
+      }) as string[];
+
+      if (!accounts.length) {
+        throw new Error("MetaMask paskyra nepasirinkta.");
+      }
+
+      const provider = new BrowserProvider(window.ethereum);
+      const code = await provider.getCode(contractAddress);
+
+      if (code === "0x") {
+        throw new Error("Nurodytu adresu sutarties nėra.");
+      }
+
+      await updateWallet(accounts[0]);
+    } catch (error: any) {
+      console.error(error);
+      setMessage(error.shortMessage || error.message || "Prisijungimo klaida.");
     }
-
-    const provider = new BrowserProvider(window.ethereum);
-
-    const network = await provider.getNetwork();
-
-    if (network.chainId !== 31337n) {
-      throw new Error(
-        `Netinkamas tinklas. Chain ID: ${network.chainId}`
-      );
-    }
-
-    const signer = await provider.getSigner();
-    const address = await signer.getAddress();
-
-    // Sukuriame sutarties objektą
-    const instance = new Contract(
-      contractAddress,
-      ABI,
-      signer
-    );
-
-    // Patikriname, ar adresu iš tikrųjų įdiegta sutartis
-    const code = await provider.getCode(contractAddress);
-
-    if (code === "0x") {
-      throw new Error(
-        "Nurodytu adresu nėra įdiegtos sutarties. Patikrinkite VITE_DEAL_ADDRESS."
-      );
-    }
-
-    // Nustatome vartotojo vaidmenį
-    const sellerData = await instance.seller();
-    const buyerData = await instance.buyer();
-
-    let detectedRole: Role = "other";
-
-    if (
-      address.toLowerCase() === sellerData[0].toLowerCase()
-    ) {
-      detectedRole = "seller";
-    } else if (
-      address.toLowerCase() === buyerData[0].toLowerCase()
-    ) {
-      detectedRole = "buyer";
-    }
-
-    setAccount(address);
-    setRole(detectedRole);
-    setContract(instance);
-    setMessage("Piniginė prijungta sėkmingai.");
-
-    await loadData(instance);
-
-  } catch (error: any) {
-    console.error("Wallet connection error:", error);
-
-    setMessage(
-      error.shortMessage ||
-      error.reason ||
-      error.message ||
-      "Prisijungimo klaida."
-    );
   }
-}
+
 
   async function loadData(instance = contract) {
     if (!instance) return;
@@ -225,49 +239,48 @@ async function connectWallet() {
     }
   }
 
-  
-async function execute(functionName: string, args: any[] = [], value?: bigint) {
-  if (!contract) {
-    setMessage("Pirmiausia prijunkite MetaMask.");
-    return;
-  }
-
-  try {
-    setLoading(true);
-    setMessage(`Vykdoma operacija: ${functionName}. Patvirtinkite MetaMask lange.`);
-
-    const method = contract.getFunction(functionName);
-
-    const tx = value !== undefined
-      ? await method(...args, { value })
-      : await method(...args);
-
-    setMessage("Operacija siunčiama į Hardhat tinklą...");
-
-    const receipt = await tx.wait();
-
-    if (!receipt || receipt.status !== 1) {
-      throw new Error("Operacija nepavyko.");
+  async function execute(functionName: string, args: any[] = [], value?: bigint) {
+    if (!contract) {
+      setMessage("Pirmiausia prijunkite MetaMask.");
+      return;
     }
 
-    setMessage("Operacija sėkmingai atlikta!");
+    try {
+      setLoading(true);
+      setMessage(`Vykdoma operacija: ${functionName}. Patvirtinkite MetaMask lange.`);
 
-    await loadData(contract);
+      const method = contract.getFunction(functionName);
 
-  } 
-  catch (error: any) {
-    console.error("Duomenų įkėlimo klaida:", error);
-    setMessage(
-      error.shortMessage ||
-      error.reason ||
-      error.message ||
-      "Nepavyko gauti duomenų."
-    );
+      const tx = value !== undefined
+        ? await method(...args, { value })
+        : await method(...args);
+
+      setMessage("Operacija siunčiama į Hardhat tinklą...");
+
+      const receipt = await tx.wait();
+
+      if (!receipt || receipt.status !== 1) {
+        throw new Error("Operacija nepavyko.");
+      }
+
+      setMessage("Operacija sėkmingai atlikta!");
+
+      await loadData(contract);
+
+    } 
+    catch (error: any) {
+      console.error("Duomenų įkėlimo klaida:", error);
+      setMessage(
+        error.shortMessage ||
+        error.reason ||
+        error.message ||
+        "Nepavyko gauti duomenų."
+      );
+    }
+    finally {
+      setLoading(false);
+    }
   }
-  finally {
-    setLoading(false);
-  }
-}
 
   const orderStatuses = [
     "PENDING",
@@ -305,9 +318,7 @@ async function execute(functionName: string, args: any[] = [], value?: bigint) {
         </div>
 
         <button onClick={connectWallet} disabled={loading}>
-          {account
-            ? `${account.slice(0, 6)}...${account.slice(-4)}`
-            : "Prisijungti su MetaMask"}
+          {account ? "Keisti MetaMask paskyrą" : "Prisijungti su MetaMask"}
         </button>
       </header>
 
@@ -317,7 +328,10 @@ async function execute(functionName: string, args: any[] = [], value?: bigint) {
         <section className="panel">
           <h2>Piniginė</h2>
           <p><b>Adresas:</b> {account}</p>
-          <p><b>Vaidmuo:</b> {role === "other" ? "Kurjeris arba kitas vartotojas" : role}</p>
+          <p>
+            <b>Vaidmuo:</b>{" "}
+            {role === "seller" ? "Pardavėjas" : role === "buyer" ? "Pirkėjas" : "Kurjeris arba kitas vartotojas"}
+          </p>
           <button onClick={() => loadData()} disabled={loading}>
             Atnaujinti duomenis
           </button>
