@@ -1,5 +1,5 @@
-//SPDX-License-Identifier: UNLICENCE (this means anyone can do whatever they want with it)
-pragma solidity ^0.9.0;
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.30;
 
 /// Deal.sol is a smart contract (s.c.) that defines the sequence of functions for one transaction (v1.0: one order of one type of product)
 /// This means 1 Buyer, 1 Seller (owner of s.c.), 1 Courier
@@ -19,12 +19,6 @@ contract Deal {
     bool public payoutsFrozen = false;
 
 /// Events 
-
-    // Changes statuses of: ... to cancel state
-    // Initiates refund
-    event OrderCancelled();
-    // Full refund to buyer
-    event BuyerRefunded();
     
     // For every listProduct()
     event ProductListed(uint indexed product_id, string name, uint stock, uint price);
@@ -43,13 +37,15 @@ contract Deal {
     event ShipmentCreated(uint indexed shipment_id, uint indexed order_id);
     event JobListed(uint indexed shipment_id);
     event JobClaimed(uint indexed shipment_id);
-    event DeliveryTransit(uint indexed shipment_id, uint out_timestamp);
+    event DeliveryBegin(uint indexed shipment_id, uint out_timestamp);
     event DeliveryComplete(uint indexed shipment_id, uint indexed order_id, uint out_timestamp, uint drop_timestamp, uint time_passed);
     event DeliveryReceived(uint indexed order_id, address buyer);
     event PaymentReleased(address indexed receiver, uint amount);
 
     event DisputeOpen(uint indexed order_id, address indexed buyer, DisputeReason reason);
-
+    // End of Dispute handling
+    // fault_addr is the person whose payout gets decreased
+    event DisputeResolved(uint indexed dispute_id, DisputeReason reason, address fault_addr);
 
 /// Data
 
@@ -137,7 +133,7 @@ contract Deal {
     // b2c: parcel box, b2b: custom location
     enum DeliveryType {
         PARCEL_BOX,
-        CUSTOM_LOC
+        CUSTOM_LOCATION
     }
 
     // Shipment of order(s). Can contain only one order for v0.1
@@ -170,6 +166,7 @@ contract Deal {
     // Enum of possible statuses of Order
     enum OrderStatus {
         PENDING,
+        CONFIRMED,
         // Buyer received from location
         DELIVERED,
         // Payout managed, after this payment released and it's the end of the main flow - does not mean that payments have been made
@@ -192,7 +189,7 @@ contract Deal {
         Shipment order_shipment;
 
         // These two vars are 0'd before dispute is open
-        string disputeReason;
+        DisputeReason disputeReason;
         bool disputed;
 
         // After order is COMPLETE, this is assigned true when eth is transferred
@@ -226,6 +223,7 @@ contract Deal {
     
     // Dispute can be resolved automatically and manually, depends on the DisputeReason
     enum DisputeType {
+        NONE, // Undefined
         // Contract resolves
         AUTOMATIC,
         // Seller reviews
@@ -234,6 +232,7 @@ contract Deal {
 
     // Some predefined reasons for dispute - this allows for sorting into manual and automatic
     enum DisputeReason {
+        NONE, // Undefined
         NOT_DELIVERED, // auto, courier fault, full refund
         DAMAGED, // auto, seller fault, full refund
         WRONG_PRODUCT, // auto, seller fault, full refund
@@ -324,18 +323,8 @@ contract Deal {
 
     }
 
-    // Safely transfers wei to receiver from sender
-    // MUST DO (msg.sender struct).payout = 0 AFTER USE
-    function safe_transfer(address payable receiver_addr, uint amount) internal{
-        require(receiver_addr != address(0), "Invalid receiver");
-        require(msg.sender != receiver_addr, "Receiver and sender cannot be the same");
-
-        // Check held balance
-        require(contract_addr.balance >= amount, "Not enough balance");
-
-        // Do payment transfer and catch failure
-        (bool success, ) = payable(receiver_addr).call{value: amount}("");
-        require(success, "Transfer failed");
+    function getDeliveryType() public view returns (DeliveryType){
+        return (buyer.buyer_type == BuyerType.B2C) ? DeliveryType.CUSTOM_LOCATION : DeliveryType.PARCEL_BOX;
     }
     
     // Adds/removes payout for receiver and removes/adds for sender
@@ -372,7 +361,7 @@ contract Deal {
 
     // Calculates Courier fee in wei
     // Courier fee is the exact extra pay (on top of general fare and difficulty, eventually) the Courier will get and seller will pay
-    function calculateCourierFee(uint order_quantity) public view returns (uint){
+    function calculateCourierFee(uint order_quantity) public pure returns (uint){
         // <= 20 order quantity
         uint b2c_fee = 500;
         // > 20 order quantity
@@ -384,7 +373,7 @@ contract Deal {
     // Calculates Shipping fee in wei
     // Shipping fee is the pay the seller will get and buyer must pay
     // Based on buyer type and location
-    function calculateShippingFee(Location chosen_location) public view returns (uint){
+    function calculateShippingFee(Location memory chosen_location) public view returns (uint){
         uint b2c_fee = 1500 + (chosen_location.x + chosen_location.y) / 1000; 
         uint b2b_fee = 2500 + (chosen_location.x + chosen_location.y) / 100;
 
@@ -411,7 +400,7 @@ contract Deal {
     // B2C: must be a location that corresponds to one of the parcel boxes
     // B2B: must be a location that does not correspond to any parcel box 
     //      must be within a 20000 meter radius of any parcel box - not v1.0
-    function isValidLocation(uint order_id, Location chosen_location) internal view returns (bool) {
+    function isValidLocation(uint order_id, Location memory chosen_location) internal view returns (bool) {
 
 
         return false;
@@ -444,7 +433,7 @@ contract Deal {
     }
     
     // (2) Buyer places an order, initialises new shipment
-    function sendOrder(uint product_id, uint quantity, Location chosen_location) view public {
+    function sendOrder(uint product_id, uint quantity, Location memory chosen_location) public {
         require(msg.sender == buyer.addr,
                 "Only buyer can place order");
         // Check if location is valid according to rules
@@ -452,13 +441,15 @@ contract Deal {
                 "Location is not valid for this buyer");
 
         uint order_total = products[product_id].price * quantity;
-
-        // Store order in s.c., assign initialised shipment with no courier
-        orders[orderseq] = Order(orderseq, buyer.addr, product_id, quantity, order_total,
-                                 Shipment(shipmentseq, orderseq, address(0), buyer.addr, 
+        Shipment memory order_shipment = Shipment(shipmentseq, orderseq, address(0), buyer.addr, 
                                           calculateShippingFee(chosen_location), calculateCourierFee(quantity),
                                           0, 0, 0,
-                                          chosen_location, ShipmentStatus.PENDING, true));
+                                          chosen_location, getDeliveryType(), ShipmentStatus.PENDING, true);
+
+        // Store order in s.c., assign initialised shipment with no courier
+        orders[orderseq] = Order(orderseq, buyer.addr, product_id, quantity, order_total, order_shipment, 
+                                 DisputeReason.NONE, false, false, 
+                                 OrderStatus.PENDING, true);
         orderseq++;
         shipmentseq++;
 
@@ -526,7 +517,7 @@ contract Deal {
     }
 
     // (5) Seller lists Courier job
-    function listJob(uint shipment_id, uint order_id) view public {
+    function listJob(uint shipment_id, uint order_id) public {
         require(msg.sender == seller.addr, 
                 "Only seller");
         require(shipments[shipment_id].init, 
@@ -539,7 +530,7 @@ contract Deal {
     }
 
     // (5.1) Courier claims job (if is elligible) and is assigned to a shipment
-    function assignCourier(uint shipment_id) view public {
+    function assignCourier(uint shipment_id) public {
         require(shipments[shipment_id].status == ShipmentStatus.LISTED,
                 "Job unavailable");
         // Find which courier is calling
@@ -551,18 +542,16 @@ contract Deal {
         require(isElligibleCourier(courier_id),
                 "Courier not elligible");
 
-        // Assign the courier, prices and change shipment status
+        // Assign the courier and change shipment status
         shipments[shipment_id].courier_addr = couriers[courier_id].addr;
         shipments[shipment_id].status = ShipmentStatus.ASSIGNED;
-        shipments[shipment_id].total = calculateShippingFee();
-        shipments[shipment_id].courier_fee = calculateCourierFee()
 
-
+        
         emit JobClaimed(shipment_id);
     }
 
     // (5.2) Courier begins delivery of shipment, notification to buyer
-    function beginDelivery(uint shipment_id) view public {
+    function beginDelivery(uint shipment_id) public {
         require(msg.sender == shipments[shipment_id].courier_addr,
                 "Only Courier");
         require(shipments[shipment_id].status == ShipmentStatus.ASSIGNED,
@@ -572,11 +561,11 @@ contract Deal {
         shipments[shipment_id].out_timestamp = block.timestamp;
         shipments[shipment_id].status = ShipmentStatus.DELIVERING;
 
-        emit DeliveryTransit(shipment_id);
+        emit DeliveryBegin(shipment_id, block.timestamp);
     }
 
     // (6) Courier completes delivery (drops off shipment at location)
-    function completeDelivery(uint shipment_id, uint order_id) view public {
+    function completeDelivery(uint shipment_id, uint order_id) public {
         require(msg.sender == shipments[shipment_id].courier_addr,
                 "Only Courier");
         require(shipments[shipment_id].status == ShipmentStatus.DELIVERING,
@@ -588,12 +577,12 @@ contract Deal {
         
         uint time_passed = shipments[shipment_id].drop_timestamp - shipments[shipment_id].out_timestamp;
 
-        emit DeliveryComplete(shipment_id, order_id, out_timestamp, drop_timestamp, time_passed);
+        emit DeliveryComplete(shipment_id, order_id,
+                              shipments[shipment_id].out_timestamp, shipments[shipment_id].drop_timestamp, time_passed);
     }
 
     // (7) Buyer receives the shipment
-    function claimDelivery(uint shipment_id, uint order_id) view 
-    public {
+    function claimDelivery(uint shipment_id, uint order_id) public {
         require(msg.sender == buyer.addr,
                 "Only buyer");
         require(shipments[shipment_id].status == ShipmentStatus.DELIVERED,
@@ -604,11 +593,11 @@ contract Deal {
         // Hold payout buyer-seller for successful delivery completion
         // Shipment fee
         uint seller_payout = shipments[shipment_id].total;
-        distributePayout(msg.sender, seller.addr, seller_payout);
+        distributePayout(msg.sender, seller.addr, int256(seller_payout));
 
         // Hold payout buyer-courier for successful delivery completion
         // Courier fee
-        distributePayout(msg.sender, shipments[shipment_id].courier_addr, (int256)calculateCourierFee(order_id));
+        distributePayout(msg.sender, shipments[shipment_id].courier_addr, int256(shipments[shipment_id].courier_fee));
 
         emit DeliveryReceived(order_id, buyer.addr);
     }
@@ -625,7 +614,7 @@ contract Deal {
         // Hold payout buyer-seller for successful order completion
         // Order total
         uint seller_payout = orders[order_id].total;
-        distributePayout(buyer.addr, msg.sender, seller_payout);
+        distributePayout(buyer.addr, msg.sender, int256(seller_payout));
 
         emit OrderComplete(order_id, buyer.addr);
     }
@@ -664,6 +653,7 @@ contract Deal {
                 "Order does not exist");
 
         orders[order_id].status = OrderStatus.DISPUTED;
+        uint shipment_id = orders[order_id].order_shipment.shipment_id;
 
         disputes[disputeseq] = Dispute(disputeseq, order_id, shipment_id, 
                                         DisputeType.NONE, reason, DisputeStatus.OPEN,
@@ -703,12 +693,11 @@ contract Deal {
         // Go to resolution logic
         if (disputes[dispute_id].disputeType == DisputeType.AUTOMATIC) {
             // Apply automatic resolve rules
-            resolveAutomaticDispute(dispute_id, fault_addr);
+            resolveAutomaticDispute(dispute_id);
         }
         else {
-            // Initiate manual review and then resolution by seller
             disputes[dispute_id].status = DisputeStatus.UNDER_REVIEW;
-            resolveManualDispute(dispute_id);
+            // Call resolveManualDispute()
         }
     }
 
@@ -730,13 +719,13 @@ contract Deal {
             // Courier fee
             uint courier_refund = orders[order_id].order_shipment.courier_fee;
             // Order total + shipping fee
-            uint seller_refund = orders[order_id].total + orders[order_id].order_shipment.total
+            uint seller_refund = orders[order_id].total + orders[order_id].order_shipment.total;
 
             // Courier -> Buyer
-            distributePayout(fault_addr, buyer_addr, (int256)courier_refund);
+            distributePayout(fault_addr, buyer_addr, int256(courier_refund));
             
             // Seller -> Buyer
-            distributePayout(seller.addr, buyer_addr, (int256)seller_refund);
+            distributePayout(seller.addr, buyer_addr, int256(seller_refund));
         } 
         // Fault is seller's
         else if (d.reason == DisputeReason.DAMAGED || d.reason == DisputeReason.WRONG_PRODUCT) {
@@ -744,7 +733,7 @@ contract Deal {
             uint seller_refund = orders[order_id].total + orders[order_id].order_shipment.courier_fee + orders[order_id].order_shipment.total;
 
             // Seller -> Buyer
-            distributePayout(fault_addr, buyer_addr, (int256)seller_refund);
+            distributePayout(fault_addr, buyer_addr, int256(seller_refund));
         }
         // Fault is seller's
         else if (d.reason == DisputeReason.CANCEL_REQUEST) {
@@ -761,25 +750,25 @@ contract Deal {
                 uint buyer_refund = orders[order_id].total + orders[order_id].order_shipment.courier_fee;
 
                 // Seller -> Buyer
-                distributePayout(fault_addr, buyer_addr, (int256)buyer_refund);
+                distributePayout(fault_addr, buyer_addr, int256(buyer_refund));
                }
             else{
                 // Order total + courier fee + shipment_fee
                 uint buyer_refund = orders[order_id].total + orders[order_id].order_shipment.courier_fee + orders[order_id].order_shipment.total;
 
                 // Seller -> Buyer
-                distributePayout(fault_addr, buyer_addr, (int256)buyer_refund);
+                distributePayout(fault_addr, buyer_addr, int256(buyer_refund));
             }
         }
 
         // Save and reset dispute fields
-        DisputeReason reason = d.reason;
-        address fault_addr = d.fault_addr;
+        DisputeReason r = d.reason;
+        address f = d.fault_addr;
 
-        dispute.status = DisputeStatus.RESOLVED;
-        dispute.fault_addr = address(0);
+        d.status = DisputeStatus.RESOLVED;
+        d.fault_addr = address(0);
 
-        emit DisputeResolved(dispute_id, reason, fault_addr, false);
+        emit DisputeResolved(dispute_id, r, f);
     }
 
     function resolveManualDispute(uint dispute_id) external onlySeller {
@@ -788,16 +777,9 @@ contract Deal {
         require(msg.sender == seller.addr,
                 "Only seller");
 
-        if (buyerAtFault) {
-            
-        } 
-        else {
-            // Refund buyer
-        }
+        
+        //d.status = DisputeStatus.RESOLVED;
 
-        d.
-        d.status = DisputeStatus.RESOLVED;
-
-        emit DisputeResolved(dispute_id, d.reason, d.fault_addr, false);
+        //emit DisputeResolved(dispute_id, d.reason, d.fault_addr);
     }
 }
