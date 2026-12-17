@@ -286,7 +286,9 @@ contract Deal {
     // Better payment resolution
     mapping(uint => uint) public orderInvoiceId;
 
+    // In this version, it is just a temporary balance holder (should be used instead of contract's balance frankly)
     mapping(uint => uint) public orderEscrow;
+    mapping(uint => bool) public payoutsAllocated;
 
     // Store all payouts (they show where the wei that s.c. holds has to go -> people usually call this balances)
     mapping(address => uint) payouts;
@@ -368,6 +370,32 @@ contract Deal {
         }
     }
 
+    // Allocates the escrow balances to old payout balances before finalising payment
+    function reallocatePayouts(uint order_id) internal {
+        require(!payoutsAllocated[order_id],
+                "Payouts already reallocated");
+
+        Order storage o = orders[order_id];
+
+        uint courier_fee = o.order_shipment.courier_fee;
+        uint seller_amount = o.total + o.order_shipment.total;
+
+        require(orderEscrow[order_id] == seller_amount + courier_fee,
+                "Escrow balance is not equal to invoice payment");
+
+        address courier_addr = shipments[o.order_shipment.shipment_id].courier_addr;
+        require(courier_addr != address(0),
+                "Courier not assigned");
+
+        // Remove money from escrow and add to payouts
+        orderEscrow[order_id] = 0;
+
+        payouts[seller.addr] += seller_amount;
+        payouts[courier_addr] += courier_fee;
+
+        payoutsAllocated[order_id] = true;
+    }
+
     // Calculates Courier fee in wei
     // Courier fee is the exact extra pay (on top of general fare and difficulty, eventually) the Courier will get and seller will pay
     function calculateCourierFee(uint order_quantity) public pure returns (uint){
@@ -436,7 +464,7 @@ contract Deal {
 
         emit DisputeInfoSubmitted(dispute_id);
     }
-
+    
 /// Sequence functions, markings "(1)", "(2)", ... represent the sequence of order fulfillment flow
 
     // C-tor of S.C.
@@ -472,10 +500,12 @@ contract Deal {
                 "Location is not valid for this buyer");
 
         uint order_total = products[product_id].price * quantity;
+        // Init shipment and storei t 
         Shipment memory order_shipment = Shipment(shipmentseq, orderseq, address(0), buyer.addr, 
                                           calculateShippingFee(chosen_location), calculateCourierFee(quantity),
                                           0, 0, 0,
                                           chosen_location, getDeliveryType(), ShipmentStatus.PENDING, true);
+        shipments[shipmentseq] = order_shipment;
 
         // Store order in s.c., assign initialised shipment with no courier
         orders[orderseq] = Order(orderseq, buyer.addr, product_id, quantity, order_total, order_shipment, 
@@ -491,6 +521,10 @@ contract Deal {
     function confirmOrder(uint product_id, uint order_id) public {
         require(msg.sender == seller.addr);
 
+        uint invoice_id = orderInvoiceId[order_id];
+        require(invoices[invoice_id].status == InvoiceStatus.PAID,
+                "Order has not been paid");
+
         // Check product stock rules
         require(products[product_id].init, 
                 "Product unavailable");
@@ -504,6 +538,7 @@ contract Deal {
         require(orders[order_id].status == OrderStatus.PENDING);
 
         orders[order_id].status = OrderStatus.CONFIRMED;
+        reallocatePayouts(order_id);
 
         emit OrderConfirmed(order_id);
     }
@@ -581,6 +616,8 @@ contract Deal {
         uint order_id = invoices[invoice_id].order_id;
         require(orders[order_id].status == OrderStatus.PENDING,
                 "Order is not pending");
+        require(orderInvoiceId[order_id] == invoice_id,
+                "Invoice does not belong to this order");
 
         invoices[invoice_id].status = InvoiceStatus.PAID;
         orderEscrow[order_id] += msg.value;
@@ -662,15 +699,6 @@ contract Deal {
         
         orders[order_id].status = OrderStatus.CONFIRMED;
 
-        // Hold payout buyer-seller for successful delivery completion
-        // Shipment fee
-        uint seller_payout = shipments[shipment_id].total;
-        distributePayout(msg.sender, seller.addr, int256(seller_payout));
-
-        // Hold payout buyer-courier for successful delivery completion
-        // Courier fee
-        distributePayout(msg.sender, shipments[shipment_id].courier_addr, int256(shipments[shipment_id].courier_fee));
-
         emit DeliveryReceived(order_id, buyer.addr);
     }
 
@@ -682,11 +710,6 @@ contract Deal {
                 "Order not yet received by buyer");
 
         orders[order_id].status = OrderStatus.COMPLETE;
-
-        // Hold payout buyer-seller for successful order completion
-        // Order total
-        uint seller_payout = orders[order_id].total;
-        distributePayout(buyer.addr, msg.sender, int256(seller_payout));
 
         emit OrderComplete(order_id, buyer.addr);
     }
