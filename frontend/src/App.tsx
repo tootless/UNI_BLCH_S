@@ -225,41 +225,49 @@ async function connectWallet() {
     }
   }
 
-  async function execute(
-    functionName: string,
-    args: any[] = [],
-    value?: bigint
-  ) {
-    if (!contract) {
-      setMessage("Pirmiausia prijunkite MetaMask.");
-      return;
-    }
-
-    try {
-      setLoading(true);
-      setMessage("Laukiama MetaMask patvirtinimo...");
-
-      const tx =
-        value !== undefined
-          ? await contract[functionName](...args, { value })
-          : await contract[functionName](...args);
-
-      setMessage("Operacija siunčiama į tinklą...");
-      await tx.wait();
-
-      setMessage("Operacija sėkmingai atlikta!");
-      await loadData();
-    } catch (error: any) {
-      setMessage(
-        error.reason ||
-        error.shortMessage ||
-        error.message ||
-        "Operacija nepavyko."
-      );
-    } finally {
-      setLoading(false);
-    }
+  
+async function execute(functionName: string, args: any[] = [], value?: bigint) {
+  if (!contract) {
+    setMessage("Pirmiausia prijunkite MetaMask.");
+    return;
   }
+
+  try {
+    setLoading(true);
+    setMessage(`Vykdoma operacija: ${functionName}. Patvirtinkite MetaMask lange.`);
+
+    const method = contract.getFunction(functionName);
+
+    const tx = value !== undefined
+      ? await method(...args, { value })
+      : await method(...args);
+
+    setMessage("Operacija siunčiama į Hardhat tinklą...");
+
+    const receipt = await tx.wait();
+
+    if (!receipt || receipt.status !== 1) {
+      throw new Error("Operacija nepavyko.");
+    }
+
+    setMessage("Operacija sėkmingai atlikta!");
+
+    await loadData(contract);
+
+  } 
+  catch (error: any) {
+    console.error("Duomenų įkėlimo klaida:", error);
+    setMessage(
+      error.shortMessage ||
+      error.reason ||
+      error.message ||
+      "Nepavyko gauti duomenų."
+    );
+  }
+  finally {
+    setLoading(false);
+  }
+}
 
   const orderStatuses = [
     "PENDING",

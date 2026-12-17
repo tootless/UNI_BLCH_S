@@ -154,3 +154,34 @@ button.danger {
     gap: 7px;
   }
 }
+
+
+input,
+select,
+textarea {
+  color: #202938;
+  background-color: #ffffff;
+  caret-color: #202938;
+  opacity: 1;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: #98a2b3;
+  opacity: 1;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  outline: 2px solid #3157c8;
+  outline-offset: 1px;
+  border-color: #3157c8;
+}
+
+input:disabled,
+select:disabled,
+textarea:disabled {
+  color: #667085;
+  background-color: #f2f4f7;
+}

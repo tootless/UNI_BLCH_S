@@ -7,7 +7,7 @@ Komandas rasyti sio projekto (idiegto pas jus) pagrindineje direktorijoje
 ## Lokaliame testavimo tinkle, naudojant MetaMask paskyra
 
 (1.)
-## Kompiliuoti ir idiegti lokaliame tinkle
+## Kompiliuoti ir idiegti smart contract lokaliame tinkle
 `npx hardhat compile`
 `npx hardhat run scripts/Deploy.ts`
 
