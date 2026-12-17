@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { BrowserProvider, Contract, formatEther } from "ethers";
+import { BrowserProvider, Contract, formatEther, getAddress } from "ethers";
 import DealArtifact from "./abi/Deal.json";
 import "./App.css";
 
@@ -42,6 +42,7 @@ function App() {
   const [evidenceURI, setEvidenceURI] = useState("");
 
   
+
 async function connectWallet() {
   try {
     if (!window.ethereum) {
@@ -52,14 +53,31 @@ async function connectWallet() {
       throw new Error("Trūksta VITE_DEAL_ADDRESS .env faile.");
     }
 
-    // Automatiškai prašome perjungti į Hardhat Local
+    // Patikriname, ar tai tikras Ethereum adresas
+    let contractAddress: string;
+
+    try {
+      const rawAddress = DEAL_ADDRESS.trim();
+
+      if (!/^0x[0-9a-fA-F]{40}$/.test(rawAddress)) {
+        throw new Error("Adresas turi būti 0x ir 40 simbolių.");
+      }
+
+      contractAddress = getAddress(rawAddress.toLowerCase());
+
+    } catch {
+      throw new Error(
+        "Neteisingas sutarties adresas. Patikrinkite VITE_DEAL_ADDRESS formatą."
+      );
+    }
+
+    // Perjungiame į Hardhat Local
     try {
       await window.ethereum.request({
         method: "wallet_switchEthereumChain",
-        params: [{ chainId: "0x7a69" }],
+        params: [{ chainId: "0x7a69" }], //31337 hex
       });
     } catch (switchError: any) {
-      // 4902 reiškia, kad tinklas dar nepridėtas
       if (switchError.code === 4902) {
         await window.ethereum.request({
           method: "wallet_addEthereumChain",
@@ -74,30 +92,59 @@ async function connectWallet() {
             rpcUrls: ["http://127.0.0.1:8545"],
           }],
         });
+
+        // Po pridėjimo dar kartą pasirenkame tinklą
+        await window.ethereum.request({
+          method: "wallet_switchEthereumChain",
+          params: [{ chainId: "0x7a69" }],
+        });
       } else {
         throw switchError;
       }
     }
 
     const provider = new BrowserProvider(window.ethereum);
+
     const network = await provider.getNetwork();
 
     if (network.chainId !== 31337n) {
-      throw new Error("Nepavyko prisijungti prie Hardhat Local.");
+      throw new Error(
+        `Netinkamas tinklas. Chain ID: ${network.chainId}`
+      );
     }
 
     const signer = await provider.getSigner();
     const address = await signer.getAddress();
-    const instance = new Contract(DEAL_ADDRESS, ABI, signer);
 
+    // Sukuriame sutarties objektą
+    const instance = new Contract(
+      contractAddress,
+      ABI,
+      signer
+    );
+
+    // Patikriname, ar adresu iš tikrųjų įdiegta sutartis
+    const code = await provider.getCode(contractAddress);
+
+    if (code === "0x") {
+      throw new Error(
+        "Nurodytu adresu nėra įdiegtos sutarties. Patikrinkite VITE_DEAL_ADDRESS."
+      );
+    }
+
+    // Nustatome vartotojo vaidmenį
     const sellerData = await instance.seller();
     const buyerData = await instance.buyer();
 
     let detectedRole: Role = "other";
 
-    if (address.toLowerCase() === sellerData[0].toLowerCase()) {
+    if (
+      address.toLowerCase() === sellerData[0].toLowerCase()
+    ) {
       detectedRole = "seller";
-    } else if (address.toLowerCase() === buyerData[0].toLowerCase()) {
+    } else if (
+      address.toLowerCase() === buyerData[0].toLowerCase()
+    ) {
       detectedRole = "buyer";
     }
 
@@ -109,14 +156,16 @@ async function connectWallet() {
     await loadData(instance);
 
   } catch (error: any) {
+    console.error("Wallet connection error:", error);
+
     setMessage(
       error.shortMessage ||
+      error.reason ||
       error.message ||
       "Prisijungimo klaida."
     );
   }
 }
-
 
   async function loadData(instance = contract) {
     if (!instance) return;
