@@ -269,11 +269,11 @@ contract Deal {
     }   
     
     // Store relevant data - this part is designed for later versions, at the moment only saves one point of data per structure
-    mapping(uint => Order) orders;
-    mapping(uint => Invoice) invoices;
-    mapping(uint => Product) products;
-    mapping(uint => Shipment) shipments;
-    mapping(uint => Dispute) disputes;
+    mapping(uint => Order) public orders;
+    mapping(uint => Invoice) public invoices;
+    mapping(uint => Product) public products;
+    mapping(uint => Shipment) public shipments;
+    mapping(uint => Dispute) public disputes;
 
     // Store all courier profiles
     mapping(uint => Courier) couriers;
@@ -344,7 +344,7 @@ contract Deal {
     }
 
     function getDeliveryType() public view returns (DeliveryType){
-        return (buyer.buyer_type == BuyerType.B2C) ? DeliveryType.CUSTOM_LOCATION : DeliveryType.PARCEL_BOX;
+        return (buyer.buyer_type == BuyerType.B2C) ? DeliveryType.PARCEL_BOX : DeliveryType.CUSTOM_LOCATION;
     }
     
     // Adds/removes payout for receiver and removes/adds for sender
@@ -647,7 +647,7 @@ contract Deal {
     }
 
     // (5) Seller lists Courier job
-    function listJob(uint shipment_id, uint order_id) public {
+    function listJob(uint shipment_id, uint order_id) public onlySeller {
         require(shipments[shipment_id].init, "Shipment does not exist");
         require(orders[order_id].init, "Order does not exist");
         require(orders[order_id].status == OrderStatus.CONFIRMED,
@@ -747,7 +747,7 @@ contract Deal {
     function completeOrder(uint order_id) public {
         require(msg.sender == seller.addr,
                 "Only seller");
-        require(orders[order_id].status == OrderStatus.CONFIRMED,
+        require(orders[order_id].status == OrderStatus.DELIVERED,
                 "Order not yet received by buyer");
 
         orders[order_id].status = OrderStatus.COMPLETE;
