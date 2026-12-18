@@ -41,7 +41,7 @@ Diegimo metu sukuriama Deal.sol. Terminale pateikiami sutarties, pardavėjo ir p
 `VITE_DEAL_ADDRESS=0x...`  
 - Sutarties ABI gaunamas iš Hardhat kompiliavimo metu sugeneruoto artefakto:
 `artifacts/contracts/Deal.sol/Deal.json`  
-Si reikia nukopijuoti i `frontend/src/abi` ir tik tuomet testi zingsnius.
+Si reikia tiesiog nukopijuoti i `frontend/src/abi` ir tik tuomet testi zingsnius.
 
 ### 3:
 Lokalus tinklas paleidziamas (rekomenduoju) atskirame terminale - esme yra tureti 2 terminalus atidarytus:
