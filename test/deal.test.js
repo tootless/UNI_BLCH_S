@@ -131,6 +131,9 @@ test('Deal: whole order fulfillment flow', { timeout: 30000 }, async () => {
   // 11. Buyer confirm delivered
   await (await deal.connect(buyer).claimDelivery(0n, 0n)).wait();
 
+  const receivedOrder = await deal.getOrder(0n);
+  assert.equal(receivedOrder.shipmentStatus, 6n); // RECEIVED
+
   // 12. Seller complete order
   await (await deal.completeOrder(0n)).wait();
 
@@ -154,6 +157,80 @@ test('Deal: whole order fulfillment flow', { timeout: 30000 }, async () => {
   assert.equal(await deal.orderPaidOut(0n, sellerAddress), true);
   assert.equal(await deal.orderPaidOut(0n, courierAddress), true);
   assert.equal(await ethers.provider.getBalance(await deal.getAddress()), 0n);
+});
+
+test('Deal: payouts are released per order', { timeout: 30000 }, async () => {
+  const {
+    deal,
+    seller,
+    buyer,
+    courier,
+    sellerAddress,
+    courierAddress,
+  } = await deployDeal();
+
+  await (await deal.connect(seller).listProduct('Coffee', 10n, 10000n)).wait();
+
+  // Buyer creates two separate orders
+  await (await deal.connect(buyer).sendOrder(
+    0n,
+    2n,
+    { x: 1000n, y: 1000n, init: true }
+  )).wait();
+
+  await (await deal.connect(buyer).sendOrder(
+    0n,
+    2n,
+    { x: 1000n, y: 1000n, init: true }
+  )).wait();
+
+  // Seller sends invoices
+  await (await deal.connect(seller).sendInvoice(0n)).wait();
+  await (await deal.connect(seller).sendInvoice(1n)).wait();
+
+  // Buyer pays both invoices
+  await (await deal.connect(buyer).payInvoice(0n, { value: 22002n })).wait();
+  await (await deal.connect(buyer).payInvoice(1n, { value: 22002n })).wait();
+
+  // Seller confirms both orders
+  await (await deal.connect(seller).confirmOrder(0n, 0n)).wait();
+  await (await deal.connect(seller).confirmOrder(0n, 1n)).wait();
+
+  // Seller registers courier and lists both jobs
+  await (await deal.connect(seller).registerCourier(courierAddress, 'Test Courier', 0)).wait();
+  await (await deal.connect(seller).listJob(0n, 0n)).wait();
+  await (await deal.connect(seller).listJob(1n, 1n)).wait();
+
+  // Courier claims both jobs
+  await (await deal.connect(courier).assignCourier(0n)).wait();
+  await (await deal.connect(courier).assignCourier(1n)).wait();
+
+  // Both shipments are delivered and received
+  await (await deal.connect(courier).beginDelivery(0n)).wait();
+  await (await deal.connect(courier).completeDelivery(0n, 0n)).wait();
+  await (await deal.connect(buyer).claimDelivery(0n, 0n)).wait();
+  await (await deal.connect(seller).completeOrder(0n)).wait();
+
+  await (await deal.connect(courier).beginDelivery(1n)).wait();
+  await (await deal.connect(courier).completeDelivery(1n, 1n)).wait();
+  await (await deal.connect(buyer).claimDelivery(1n, 1n)).wait();
+  await (await deal.connect(seller).completeOrder(1n)).wait();
+
+  assert.equal(await deal.payouts(sellerAddress), 43004n);
+  assert.equal(await deal.payouts(courierAddress), 1000n);
+
+  // Seller withdraws only the payout from the first order
+  await (await deal.connect(seller).releasePayment(0n)).wait();
+
+  assert.equal(await deal.payouts(sellerAddress), 21502n);
+  assert.equal(await deal.orderPayouts(0n, sellerAddress), 0n);
+  assert.equal(await deal.orderPayouts(1n, sellerAddress), 21502n);
+
+  // Courier can still withdraw the payout from the first order
+  await (await deal.connect(courier).releasePayment(0n)).wait();
+
+  assert.equal(await deal.payouts(courierAddress), 500n);
+  assert.equal(await deal.orderPayouts(1n, courierAddress), 500n);
 });
 
 test('Deal: permissions and invalid data', { timeout: 30000 }, async () => {
@@ -295,6 +372,11 @@ test('Deal: incorrect action order and repeated actions', { timeout: 30000 }, as
 
   await (await deal.connect(seller).sendInvoice(0n)).wait();
 
+  // Seller cannot send the same invoice twice
+  await assert.rejects(async () => {
+    await deal.connect(seller).sendInvoice(0n);
+  });
+
   // Buyer cannot pay incorrect amount
   await assert.rejects(async () => {
     await deal.connect(buyer).payInvoice(0n, { value: 22001n });
@@ -347,14 +429,24 @@ test('Deal: incorrect action order and repeated actions', { timeout: 30000 }, as
     await deal.connect(courier).beginDelivery(0n);
   });
 
-  // Courier cannot complete delivery before it has begun again
+  // Courier cannot complete delivery for an incorrect order
+  await assert.rejects(async () => {
+    await deal.connect(courier).completeDelivery(0n, 1n);
+  });
+
+  // Courier completes delivery
   await (await deal.connect(courier).completeDelivery(0n, 0n)).wait();
 
   await assert.rejects(async () => {
     await deal.connect(courier).completeDelivery(0n, 0n);
   });
 
-  // Buyer cannot claim delivery twice
+  // Buyer cannot claim delivery for an incorrect order
+  await assert.rejects(async () => {
+    await deal.connect(buyer).claimDelivery(0n, 1n);
+  });
+
+  // Buyer claims delivery
   await (await deal.connect(buyer).claimDelivery(0n, 0n)).wait();
 
   await assert.rejects(async () => {
@@ -413,7 +505,7 @@ test('Deal: courier permissions and eligibility', { timeout: 30000 }, async () =
     courierAddress,
   } = await deployDeal(1); // 1 = BuyerType.B2B
 
-  await preparePaidOrder(deal, seller, buyer);
+  await preparePaidOrder(deal, seller, buyer, 23020n);
 
   await (await deal.connect(seller).confirmOrder(0n, 0n)).wait();
 
@@ -457,12 +549,12 @@ test('Deal: manual dispute and payout accounting', { timeout: 30000 }, async () 
   assert.equal(await deal.payouts(courierAddress), 500n);
 
   // Buyer opens dispute
-  // 4 = DisputeReason.OTHER
-  await (await deal.connect(buyer).disputeOrder(0n, 4)).wait();
+  // 5 = DisputeReason.OTHER
+  await (await deal.connect(buyer).disputeOrder(0n, 5)).wait();
 
   // Dispute cannot be opened twice
   await assert.rejects(async () => {
-    await deal.connect(buyer).disputeOrder(0n, 4);
+    await deal.connect(buyer).disputeOrder(0n, 5);
   });
 
   // Review dispute
@@ -492,13 +584,12 @@ test('Deal: manual dispute and payout accounting', { timeout: 30000 }, async () 
   assert.equal(await deal.payouts(courierAddress), 0n);
   assert.equal(await deal.payouts(buyerAddress), 22002n);
 
-  // Contract still holds the funds until a valid withdrawal is possible
-  assert.equal(await ethers.provider.getBalance(await deal.getAddress()), 22002n);
+  // Buyer withdraws the approved refund
+  await (await deal.connect(buyer).releasePayment(0n)).wait();
 
-  // Disputed order cannot release payment
-  await assert.rejects(async () => {
-    await deal.connect(buyer).releasePayment(0n);
-  });
+  assert.equal(await deal.payouts(buyerAddress), 0n);
+  assert.equal(await deal.orderPaidOut(0n, buyerAddress), true);
+  assert.equal(await ethers.provider.getBalance(await deal.getAddress()), 0n);
 
   // Seller cannot resolve the same dispute twice
   await assert.rejects(async () => {

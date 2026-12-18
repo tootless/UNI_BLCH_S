@@ -63,6 +63,28 @@ Sioje vietoje bus tikrinama MetaMask paskyra (wallet), kurios prijungtos prie ti
 5. Paleisti interneto sąsają su `npm run dev`.
 6. MetaMask pasirinkti pardavėjo, pirkėjo arba kurjerio paskyrą.
 
+# Versijos 0.3 pakeitimai
+
+## 1. Smart contract logikos klaidos
+### ChatGPT Free modelio isskirtos pagrindines logikos problemos
+1. Pakartotinis pristatymo patvirtinimas. claimDelivery() pakeičia tik užsakymo būseną, bet ne siuntos būseną į RECEIVED. Dėl to pirkėjas gali patvirtinti tą pačią siuntą kelis kartus.
+2. Nesusieti užsakymo ir siuntos būsenų pakeitimai. beginDelivery() ir completeDelivery() keičia siuntos būseną, bet ne orders[...].order_shipment.status. Dėl to ginčų sprendimo logika gali naudoti pasenusią būseną.
+3. Neužtikrinamas perduodamų ID sutapimas. Pavyzdžiui, completeDelivery(shipment_id, order_id) nepatikrina, ar nurodytas užsakymas iš tikrųjų priklauso tai siuntai.
+4. Netikslus išmokų apskaitos valdymas. releasePayment() išmoka visą naudotojo payouts balansą, nors pažymi, kad išmokėtas tik vieno užsakymo mokėjimas. Tai gali neteisingai paveikti kitų užsakymų lėšas.
+5. Ginčo sprendimas neužbaigia užsakymo būsenos. Net ir patvirtinus grąžinimą, užsakymas lieka DISPUTED, todėl pirkėjas negali pasiimti jam priskirtų lėšų per releasePayment().
+
+TLDR: Klaidos yra busenu valdyme (ypac gincu handling ir payment withdrawal) ir requirement patikrinimuose (ju per mazai, neapima visu svarbiu dalyku).
+
+## 2. Automatiniu testu klaidos
+Tikslas: isplesti testus, kad veiktu su istaisyta logika (plius patikrintu kai kuriuos konkrecius ivykius is pataisytu)
+
+### Izvalgos, rezultatai
+- (1.) Visi logikos punktai Deal.sol buvo pataisyti. Perzvelgus koda, priimiau kiekviena pasiulyma, todel kad sis modelis turejo visa musu pokalbiu, apie versijas 0.1 bei 0.2, istorija, tad zino konkreciai kokia yra mano projektuota logika. 
+- (2.) Nauji testai buvo atlikti ir praejo, kaip aprasyta zemiau.
+
+### Uzklausa
+Uzklausa buvo labai iprasta
+
 # Automatiniai testai
 
 Paleidžiami komanda:
@@ -71,39 +93,13 @@ Paleidžiami komanda:
 - Yra sukuriamas atskiras testavimo tinklas -> prieš juos paleidžiant nereikia atskirai vykdyti `npx hardhat node`.
 - Kiekvienas testas gauna naują sutarties pavyzdi, todėl vieno testo pakeista būsena netrukdo kitam.
 
-## Testu struktura pagal uzduoties aprasa:
-|          Užduoties reikalavimas          |                               Testas                              |
-|:----------------------------------------:|:-----------------------------------------------------------------:|
-| Sėkminga pagrindinio proceso eiga        | whole order fulfillment flow                                      |
-| Dalyvių teisės ir svetimos paskyros      | permissions and invalid data, courier permissions and eligibility |
-| Netinkami duomenys                       | permissions and invalid data                                      |
-| Veiksmų tvarka ir pakartotiniai veiksmai | incorrect action order and repeated actions                       |
-| Atšaukimo scenarijus                     | buyer cancels an unconfirmed paid order                           |
-| Lėšų apskaita                            | Pagrindinis procesas ir manual dispute and payout accounting      |
+## Testu aprasas v0.3:
 
-## Neigiami testu rezultatai v0.2
-Testai buvo parasyti su originalia logika mintyse, negalvojant apie smart contract galimas klaidas - taip pat, atitinkami klaidu pataisymai palikti v0.3.
+
+## Testu rezultatai v0.3
 
 Rezultatai:
-```bash
-✔ Deal: whole order fulfillment flow
 
-  ✔ Deal: permissions and invalid data
-
-  1) Deal: incorrect action order and repeated actions
-
-  ✔ Deal: buyer cancels an unconfirmed paid order
-
-  2) Deal: courier permissions and eligibility
-
-  3) Deal: manual dispute and payout accounting
-  ```
-
-Rezultatas `incorrect action order and repeated actions`:
-- claimDelivery() funkcija pakeičia užsakymo būseną į **DELIVERED**, bet nepakeičia siuntos būsenos iš **DELIVERED** į **RECEIVED**. Todėl antras claimDelivery() iškvietimas pagal dabartinę sutarties logiką taip pat sėkmingas.
-
-## Izvalgos
-Testus po pirmo paleidimo reikejo padaryti taip, kad jie specialiai netikrintu kai kuriu logiskai klaidingu vietu, pvz. 
 
 # DApp architektura
 - Statinis smart contract adresas + ABI

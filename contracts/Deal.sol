@@ -9,8 +9,6 @@ pragma solidity ^0.8.30;
 contract Deal {
 /// Addresses
 
-    address contract_addr = address(this);
-
     // Initiate Buyer and Seller profiles
     Seller public seller;
     Buyer public buyer;
@@ -235,8 +233,8 @@ contract Deal {
     enum DisputeReason {
         NONE, // Undefined
         NOT_DELIVERED, // auto, courier fault, full refund
-        DAMAGED, // auto, seller fault, full refund
-        WRONG_PRODUCT, // auto, seller fault, full refund
+        DAMAGED, // manual, seller fault, full refund after seller review
+        WRONG_PRODUCT, // manual, seller fault, full refund after seller review
         // General cancelation - result depends on time of dispute opening
         CANCEL_REQUEST,
         OTHER // manual
@@ -286,6 +284,10 @@ contract Deal {
     // In this version, it is just a temporary balance holder (should be used instead of contract's balance frankly)
     mapping(uint => uint) public orderEscrow;
     mapping(uint => bool) public payoutsAllocated;
+    mapping(uint => bool) public invoiceCreated;
+
+    // Tracks each user's payout separately for every order
+    mapping(uint => mapping(address => uint)) public orderPayouts;
 
     // Because withdrawal system for both buyer and courier
     mapping(uint => mapping(address => bool)) public orderPaidOut;
@@ -311,6 +313,7 @@ function getProduct(uint productId) external view returns (
     bool init
 ) {
     Product storage p = products[productId];
+    require(p.init, "Product does not exist");
     return (p.id, p.name, p.stock, p.price, p.init);
 }
 
@@ -329,6 +332,7 @@ function getOrder(uint orderId) external view returns (
     uint shipmentStatus
 ) {
     Order storage o = orders[orderId];
+    require(o.init, "Order does not exist");
     Shipment storage s = shipments[o.order_shipment.shipment_id];
 
     return (
@@ -355,6 +359,7 @@ function getInvoice(uint invoiceId) external view returns (
     bool init
 ) {
     Invoice storage i = invoices[invoiceId];
+    require(i.init, "Invoice does not exist");
 
     return (
         i.invoice_id,
@@ -401,18 +406,17 @@ function getCounters() external view returns (
 
 /// Other functions
 
-    function registerBuyer() public {
-
-    }
-
     // Seller registers a Courier account
     function registerCourier(address courier_addr, string memory courier_name, CourierElligibility eligibility) public onlySeller {
-        require(courier_addr != address(0), 
-                "Invalid courier address");
-        require(!couriers[courierseq].init, 
-                "Courier already exists");
+        require(courier_addr != address(0), "Invalid courier address");
+        require(courier_addr != seller.addr && courier_addr != buyer.addr,
+                "Courier must be a separate participant");
+        require(bytes(courier_name).length > 0, "Courier name cannot be empty");
+        require(!couriers[courier_ids[courier_addr]].init
+                || couriers[courier_ids[courier_addr]].addr != courier_addr,
+                "Courier already registered");
 
-        couriers[courierseq] = Courier(courier_addr, courier_name,eligibility, true);
+        couriers[courierseq] = Courier(courier_addr, courier_name, eligibility, true);
         courier_ids[courier_addr] = courierseq;
         courierseq++;
     }
@@ -425,27 +429,26 @@ function getCounters() external view returns (
     // Checks contract balance
     // Amount can be negative
     // Amount must be converted to (int256) when using function, payouts are uint as well so no worries
-    function distributePayout(address sender_addr, address receiver_addr, int256 amount) internal {
-        require(amount != type(int256).min, 
-                "Invalid amount");
+    function distributePayout(uint order_id, address sender_addr, address receiver_addr, int256 amount) internal {
+        require(amount != type(int256).min, "Invalid amount");
 
         // Sender -> receiver
         if (amount > 0) {
             uint256 value = uint256(amount);
+            require(orderPayouts[order_id][sender_addr] >= value, "Insufficient sender balance");
 
-            require(payouts[sender_addr] >= value,
-                    "Insufficient sender balance");
-
+            orderPayouts[order_id][sender_addr] -= value;
+            orderPayouts[order_id][receiver_addr] += value;
             payouts[sender_addr] -= value;
             payouts[receiver_addr] += value;
         }
         // Receiver -> sender
         else if (amount < 0) {
             uint256 value = uint256(-amount);
+            require(orderPayouts[order_id][receiver_addr] >= value, "Insufficient receiver balance");
 
-            require(payouts[receiver_addr] >= value,
-                    "Insufficient receiver balance");
-
+            orderPayouts[order_id][receiver_addr] -= value;
+            orderPayouts[order_id][sender_addr] += value;
             payouts[receiver_addr] -= value;
             payouts[sender_addr] += value;
         }
@@ -550,6 +553,9 @@ function getCounters() external view returns (
     // C-tor of S.C.
     // buyerType "B2C" or "B2B" chosen on registration
     constructor(address buyerAddr, BuyerType buyerType){
+        require(buyerAddr != address(0), "Invalid buyer address");
+        require(buyerAddr != msg.sender, "Buyer cannot be seller");
+
         // Seller is owner of contract
         seller = Seller(msg.sender, "Seller", true);
         buyer = Buyer(buyerAddr, "Buyer", buyerType, true);
@@ -619,6 +625,8 @@ function getCounters() external view returns (
         require(invoice.init, "Invoice does not exist");
         require(invoice.order_id == order_id, "Incorrect invoice");
         require(invoice.status == InvoiceStatus.PAID, "Order has not been paid");
+        require(products[product_id].init, "Product does not exist");
+        require(products[product_id].stock >= o.quantity, "Not enough stock");
         
         // Reallocate payments to payouts
         uint seller_amount = o.total + o.order_shipment.total;
@@ -631,6 +639,7 @@ function getCounters() external view returns (
 
         // Courier not assigned yet, just transfer order total and shipment price
         payouts[seller.addr] += seller_amount;
+        orderPayouts[order_id][seller.addr] += seller_amount;
         orderEscrow[order_id] -= seller_amount;
 
         o.status = OrderStatus.CONFIRMED;
@@ -640,28 +649,25 @@ function getCounters() external view returns (
 
     // (3) Seller sends invoice
     function sendInvoice(uint order_id) public {
-        require(msg.sender == seller.addr);
-
-        // Order must be valid and confirmed
-        require(orders[order_id].init,
-                "Order does not exist");
-        require(orders[order_id].status == OrderStatus.PENDING,
-                "Order not pending");
-        
+        require(msg.sender == seller.addr, "Only seller");
+        require(orders[order_id].init, "Order does not exist");
+        require(orders[order_id].status == OrderStatus.PENDING, "Order not pending");
+        require(!invoiceCreated[order_id], "Invoice already exists");
 
         // Calculate order total + courier fee + shipping fee
         uint courier_fee = orders[order_id].order_shipment.courier_fee;
         uint shipping_fee = orders[order_id].order_shipment.total;
-
         uint invoice_total = orders[order_id].total + courier_fee + shipping_fee;
 
         invoices[invoiceseq] = Invoice(invoiceseq, order_id, invoice_total, block.timestamp, block.timestamp + 1 days,
                                        InvoiceStatus.UNPAID, true);
         orderInvoiceId[order_id] = invoiceseq;
+        invoiceCreated[order_id] = true;
 
-        emit InvoiceSent(invoiceseq, order_id, buyer.addr);
+        emit InvoiceSent(invoiceseq, order_id, orders[order_id].buyer_addr);
         invoiceseq++;
     }
+
     // (3.1*) Buyer cancels unconfirmed order
     function cancelUnconfirmedOrder(uint order_id) external onlyBuyer {
         Order storage o = orders[order_id];
@@ -677,6 +683,8 @@ function getCounters() external view returns (
         Invoice storage invoice = invoices[invoice_id];
 
         require(invoice.init, "Invoice does not exist");
+        require(invoice.order_id == order_id && orderInvoiceId[order_id] == invoice_id,
+                "Incorrect invoice");
         require(invoice.status == InvoiceStatus.PAID,
                 "Invoice has not been paid");
 
@@ -709,6 +717,8 @@ function getCounters() external view returns (
                 "Invoice already paid or unavailable");
 
         uint order_id = invoices[invoice_id].order_id;
+        require(orders[order_id].init, "Order does not exist");
+        require(orders[order_id].buyer_addr == msg.sender, "Not your order");
         require(orders[order_id].status == OrderStatus.PENDING,
                 "Order is not pending");
         require(orderInvoiceId[order_id] == invoice_id,
@@ -728,11 +738,14 @@ function getCounters() external view returns (
                 "Order is not confirmed");
         require(shipments[shipment_id].order_id == order_id,
                 "Incorrect shipment");
+        require(orders[order_id].order_shipment.shipment_id == shipment_id,
+                "Shipment does not belong to this order");
 
         require(shipments[shipment_id].status == ShipmentStatus.PENDING,
                 "Shipment is not pending");
         
         shipments[shipment_id].status = ShipmentStatus.LISTED;
+        orders[order_id].order_shipment.status = ShipmentStatus.LISTED;
 
         // Await Courier's response here
         emit JobListed(shipment_id);
@@ -759,6 +772,9 @@ function getCounters() external view returns (
         uint order_id = s.order_id;
         uint courier_fee = s.courier_fee;
 
+        require(orders[order_id].init, "Order does not exist");
+        require(orders[order_id].order_shipment.shipment_id == shipment_id,
+                "Shipment does not belong to this order");
         require(orders[order_id].status == OrderStatus.CONFIRMED,
                 "Order is not confirmed");
         require(orderEscrow[order_id] == courier_fee,
@@ -771,6 +787,7 @@ function getCounters() external view returns (
         orders[order_id].order_shipment.status = ShipmentStatus.ASSIGNED;
 
         payouts[msg.sender] += courier_fee;
+        orderPayouts[order_id][msg.sender] += courier_fee;
         orderEscrow[order_id] = 0;
 
         emit JobClaimed(shipment_id);
@@ -778,81 +795,106 @@ function getCounters() external view returns (
 
     // (5.2) Courier begins delivery of shipment, notification to buyer
     function beginDelivery(uint shipment_id) public {
-        require(msg.sender == shipments[shipment_id].courier_addr,
-                "Only Courier");
-        require(shipments[shipment_id].status == ShipmentStatus.ASSIGNED,
-                "Shipment is not assigned");
-        
+        Shipment storage s = shipments[shipment_id];
+        require(s.init, "Shipment does not exist");
+        require(msg.sender == s.courier_addr, "Only Courier");
+        require(s.status == ShipmentStatus.ASSIGNED, "Shipment is not assigned");
+
+        Order storage o = orders[s.order_id];
+        require(o.init, "Order does not exist");
+        require(o.status == OrderStatus.CONFIRMED, "Order is not confirmed");
+
         // Change shipment state and ship out timestamp
-        shipments[shipment_id].out_timestamp = block.timestamp;
-        shipments[shipment_id].status = ShipmentStatus.DELIVERING;
+        s.out_timestamp = block.timestamp;
+        s.status = ShipmentStatus.DELIVERING;
+        o.order_shipment.status = ShipmentStatus.DELIVERING;
 
         emit DeliveryBegin(shipment_id, block.timestamp);
     }
 
     // (6) Courier completes delivery (drops off shipment at location)
     function completeDelivery(uint shipment_id, uint order_id) public {
-        require(msg.sender == shipments[shipment_id].courier_addr,
-                "Only Courier");
-        require(shipments[shipment_id].status == ShipmentStatus.DELIVERING,
-                "Shipment delivery has not been started");   
-        
-        // Change shipment state and drop off timestamp
-        shipments[shipment_id].drop_timestamp = block.timestamp;
-        shipments[shipment_id].status = ShipmentStatus.DELIVERED;
-        
-        uint time_passed = shipments[shipment_id].drop_timestamp - shipments[shipment_id].out_timestamp;
+        Shipment storage s = shipments[shipment_id];
+        require(s.init, "Shipment does not exist");
+        require(msg.sender == s.courier_addr, "Only Courier");
+        require(s.order_id == order_id, "Shipment does not belong to this order");
+        require(s.status == ShipmentStatus.DELIVERING, "Shipment delivery has not been started");
 
-        emit DeliveryComplete(shipment_id, order_id,
-                              shipments[shipment_id].out_timestamp, shipments[shipment_id].drop_timestamp, time_passed);
+        Order storage o = orders[order_id];
+        require(o.init, "Order does not exist");
+        require(o.status == OrderStatus.CONFIRMED, "Order is not confirmed");
+
+        // Change shipment state and drop off timestamp
+        s.drop_timestamp = block.timestamp;
+        s.status = ShipmentStatus.DELIVERED;
+        o.order_shipment.status = ShipmentStatus.DELIVERED;
+
+        uint time_passed = s.drop_timestamp - s.out_timestamp;
+        emit DeliveryComplete(shipment_id, order_id, s.out_timestamp, s.drop_timestamp, time_passed);
     }
 
     // (7) Buyer receives the shipment
     function claimDelivery(uint shipment_id, uint order_id) public {
-        require(msg.sender == buyer.addr,
-                "Only buyer");
-        require(shipments[shipment_id].status == ShipmentStatus.DELIVERED,
-                "Shipment not delivered");
-        
-        orders[order_id].status = OrderStatus.DELIVERED;
+        require(msg.sender == buyer.addr, "Only buyer");
 
-        emit DeliveryReceived(order_id, buyer.addr);
+        Shipment storage s = shipments[shipment_id];
+        require(s.init, "Shipment does not exist");
+        require(s.order_id == order_id, "Shipment does not belong to this order");
+        require(s.buyer == msg.sender, "Not your shipment");
+        require(s.status == ShipmentStatus.DELIVERED, "Shipment not delivered");
+
+        Order storage o = orders[order_id];
+        require(o.init, "Order does not exist");
+        require(o.buyer_addr == msg.sender, "Not your order");
+        require(o.order_shipment.shipment_id == shipment_id,
+                "Shipment does not belong to this order");
+        require(o.status == OrderStatus.CONFIRMED, "Order cannot be received in its current state");
+
+        // Mark both shipment and order as received
+        s.status = ShipmentStatus.RECEIVED;
+        o.order_shipment.status = ShipmentStatus.RECEIVED;
+        o.status = OrderStatus.DELIVERED;
+
+        emit DeliveryReceived(order_id, msg.sender);
     }
 
     // (7.1) Seller confirms order completion
     function completeOrder(uint order_id) public {
-        require(msg.sender == seller.addr,
-                "Only seller");
-        require(orders[order_id].status == OrderStatus.DELIVERED,
-                "Order not yet received by buyer");
+        require(msg.sender == seller.addr, "Only seller");
 
-        orders[order_id].status = OrderStatus.COMPLETE;
+        Order storage o = orders[order_id];
+        require(o.init, "Order does not exist");
+        require(o.status == OrderStatus.DELIVERED, "Order not yet received by buyer");
 
-        emit OrderComplete(order_id, buyer.addr);
+        Shipment storage s = shipments[o.order_shipment.shipment_id];
+        require(s.init && s.order_id == order_id
+                && s.status == ShipmentStatus.RECEIVED,
+                "Shipment has not been received");
+
+        o.status = OrderStatus.COMPLETE;
+        emit OrderComplete(order_id, o.buyer_addr);
     }
 
     // (8.) Release payment for one user BY WITHDRAWAL
-    function releasePayment(uint order_id) external notDisputed(order_id){
-        require(orders[order_id].init,
-                "Order does not exist");
-        require(orders[order_id].status == OrderStatus.COMPLETE,
-                "Order has not been received"); // delivered and received
-        // Payment has to not be released yet for this user
-        require(!orderPaidOut[order_id][msg.sender],
-                "Order has already been paid out by this user");
+    function releasePayment(uint order_id) external notDisputed(order_id) {
+        Order storage o = orders[order_id];
+        require(o.init, "Order does not exist");
+        require(o.status == OrderStatus.COMPLETE || o.status == OrderStatus.CANCELLED,
+                "Order is not ready for payout");
+        require(!orderPaidOut[order_id][msg.sender], "Order has already been paid out by this user");
 
-        uint256 amount = payouts[msg.sender];
-        require(amount > 0, 
-                "No payout available");
+        // Withdraw only the caller's payout allocated to this order
+        uint256 amount = orderPayouts[order_id][msg.sender];
+        require(amount > 0, "No payout available");
 
-        // Reentrancy 
+        // Effects before interaction to prevent reentrancy
         orderPaidOut[order_id][msg.sender] = true;
-        payouts[msg.sender] = 0;
+        orderPayouts[order_id][msg.sender] = 0;
+        payouts[msg.sender] -= amount;
 
-        // Transfer eth
+        // Transfer ETH
         (bool success, ) = payable(msg.sender).call{value: amount}("");
-        require(success, 
-                "Payment transfer failed");
+        require(success, "Payment transfer failed");
 
         emit PaymentReleased(msg.sender, amount);
     }
@@ -861,21 +903,34 @@ function getCounters() external view returns (
 
     // Buyer opens dispute
     function disputeOrder(uint order_id, DisputeReason reason) external onlyBuyer {
-        require(orders[order_id].status != OrderStatus.DISPUTED,
-                "Already disputed");
-        require(orders[order_id].init, 
-                "Order does not exist");
-        require(orders[order_id].order_shipment.courier_addr != address(0),
-                "Courier not assigned");
+        Order storage o = orders[order_id];
+        require(o.init, "Order does not exist");
+        require(o.buyer_addr == msg.sender, "Not your order");
+        require(o.status == OrderStatus.CONFIRMED || o.status == OrderStatus.DELIVERED,
+                "Order cannot be disputed in its current state");
+        require(reason != DisputeReason.NONE, "Invalid dispute reason");
+        require(o.order_shipment.courier_addr != address(0), "Courier not assigned");
 
-        orders[order_id].status = OrderStatus.DISPUTED;
-        uint shipment_id = orders[order_id].order_shipment.shipment_id;
+        ShipmentStatus currentShipmentStatus = shipments[o.order_shipment.shipment_id].status;
+        if (reason == DisputeReason.NOT_DELIVERED) {
+            require(currentShipmentStatus == ShipmentStatus.ASSIGNED
+                    || currentShipmentStatus == ShipmentStatus.DELIVERING,
+                    "Shipment has already been delivered");
+        }
+        if (reason == DisputeReason.DAMAGED || reason == DisputeReason.WRONG_PRODUCT) {
+            require(currentShipmentStatus == ShipmentStatus.DELIVERED
+                    || currentShipmentStatus == ShipmentStatus.RECEIVED,
+                    "Shipment has not been delivered yet");
+        }
 
-        disputes[disputeseq] = Dispute(disputeseq, order_id, shipment_id, 
+        o.status = OrderStatus.DISPUTED;
+        uint shipment_id = o.order_shipment.shipment_id;
+
+        disputes[disputeseq] = Dispute(disputeseq, order_id, shipment_id,
                                         DisputeType.NONE, reason, DisputeStatus.OPEN,
                                         "", "", false, true);
 
-        emit DisputeOpen(order_id, buyer.addr, reason);
+        emit DisputeOpen(order_id, msg.sender, reason);
         disputeseq++;
     }
 
@@ -887,6 +942,7 @@ function getCounters() external view returns (
                 "Dispute is not open");
 
         Dispute storage d = disputes[dispute_id];
+        require(d.reason != DisputeReason.NONE, "Invalid dispute reason");
 
         // Assign dispute type
         if(d.reason == DisputeReason.NOT_DELIVERED){ // full refund, deduct courierpay
@@ -933,10 +989,10 @@ function getCounters() external view returns (
         // Fault is courier's, Full refund
         if (d.reason == DisputeReason.NOT_DELIVERED) {
             // Courier -> Buyer
-            distributePayout(courier_addr, buyer_addr, int256(courier_fee_refund));
+            distributePayout(order_id, courier_addr, buyer_addr, int256(courier_fee_refund));
             
             // Seller -> Buyer
-            distributePayout(seller.addr, buyer_addr, int256(seller_fees_refund));
+            distributePayout(order_id, seller.addr, buyer_addr, int256(seller_fees_refund));
         } 
 
         // // Fault is seller's, Full refund
@@ -961,26 +1017,28 @@ function getCounters() external view returns (
             // Delivery started/in process/done - shipment fee not refunded
             if(orders[order_id].order_shipment.status == ShipmentStatus.ASSIGNED
                || orders[order_id].order_shipment.status == ShipmentStatus.DELIVERING
-               || orders[order_id].order_shipment.status == ShipmentStatus.DELIVERED)
+               || orders[order_id].order_shipment.status == ShipmentStatus.DELIVERED
+               || orders[order_id].order_shipment.status == ShipmentStatus.RECEIVED)
                {
                 // Order total
                 uint order_total_refund = orders[order_id].total;
 
                 // Seller -> Buyer
-                distributePayout(seller.addr, buyer_addr, int256(order_total_refund));
+                distributePayout(order_id, seller.addr, buyer_addr, int256(order_total_refund));
                }
                // Full refund otherwise
             else{
                 // Seller -> Buyer
-                distributePayout(seller.addr, buyer_addr, int256(seller_fees_refund));
+                distributePayout(order_id, seller.addr, buyer_addr, int256(seller_fees_refund));
 
                 // Courier -> Buyer
-                distributePayout(courier_addr, buyer_addr, int256(courier_fee_refund));
+                distributePayout(order_id, courier_addr, buyer_addr, int256(courier_fee_refund));
             }
         }
 
         d.status = DisputeStatus.RESOLVED;
-        
+        orders[order_id].status = OrderStatus.CANCELLED;
+
         emit DisputeResolved(dispute_id, d.reason);
     }
 
@@ -995,8 +1053,10 @@ function getCounters() external view returns (
                 "Dispute does not exist");
         require(d.status == DisputeStatus.UNDER_REVIEW,
                 "Dispute is not under review");
-        require(bytes(d.additionalInfo).length > 0,
+        require(d.infoSubmitted && bytes(d.additionalInfo).length > 0,
                 "Buyer has not submitted additional information");
+        require(d.disputeType == DisputeType.MANUAL,
+                "Dispute is not manual");
 
         uint order_id = d.order_id;
         address buyer_addr = orders[order_id].buyer_addr;
@@ -1006,12 +1066,23 @@ function getCounters() external view returns (
             uint seller_fees_refund = orders[order_id].total + orders[order_id].order_shipment.total;
             uint courier_fee_refund = orders[order_id].order_shipment.courier_fee;
             // Seller -> Buyer
-            distributePayout(seller.addr,buyer_addr,int256(seller_fees_refund));
+            distributePayout(order_id, seller.addr, buyer_addr, int256(seller_fees_refund));
             // Courier -> Buyer
-            distributePayout(orders[order_id].order_shipment.courier_addr,buyer_addr,int256(courier_fee_refund));
+            distributePayout(order_id, orders[order_id].order_shipment.courier_addr, buyer_addr, int256(courier_fee_refund));
         }
 
         d.status = DisputeStatus.RESOLVED;
+
+        if (approveRefund) {
+            // Approved refund closes the order; the buyer can withdraw the refund
+            orders[order_id].status = OrderStatus.CANCELLED;
+        } else {
+            // If refund is denied, restore the order to its state before the dispute
+            ShipmentStatus shipmentStatus = shipments[d.shipment_id].status;
+            orders[order_id].status = (shipmentStatus == ShipmentStatus.RECEIVED)
+                ? OrderStatus.DELIVERED
+                : OrderStatus.CONFIRMED;
+        }
 
         emit DisputeResolved(dispute_id, d.reason);
     }
