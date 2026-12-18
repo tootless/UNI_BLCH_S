@@ -1,33 +1,84 @@
 # Dependencies
-Reikia `node.js`
+Reikia:  
+- `Node.js`,
+- `npm`.
+- MetaMask naršyklės plėtinys.
 
-# Paleidimas
-Komandas rasyti sio projekto (idiegto pas jus) pagrindineje direktorijoje
+Visi idiegiami komanda:  
+`npm install`
 
-## Lokaliame testavimo tinkle, naudojant MetaMask paskyra
+# Paleidimo apzvalga
 
-(1.)
-## Kompiliuoti ir idiegti smart contract lokaliame tinkle
-`npx hardhat compile`
-`npx hardhat run scripts/Deploy.ts`
-
-## Local network
-
-### (2.) Terminalas 1:
+# Paleidimas Hardhat lokaliame tinkle
 `npx hardhat node`
 
-### (3.) Terminalas 2:
-`npx hardhat compile`
+Projekte naudoti tinklo parametrai:  
+- RPC adresas: http://127.0.0.1:8545;
+- Chain ID: 31337;
+- tinklo pav. MetaMask piniginėje: hardhat local.
+
+## Paskyru duomenys
+Hardhat sugeneruoja testines paskyras su ETH. Demo paskyros:
+- Paskyra 0 – pardavėjas (sutarties owner);
+- Paskyra 1 – pirkėjas;
+- Paskyra 2 – kurjeris.
+
+MetaMask paskyros importuojamos naudojant atitinkamus **privačiuosius raktus**, kuriuos pateikia Hardhat lokalaus tinklo terminalas (padarius `npx hardhat node`).  
+Kurjerio paskyrą pardavėjas turi užregistruoti per interneto sąsają.
+
+# Instrukcija
+Svarbu: dependencies (MetaMask ir Hardhat tinklo setup) turi buti ispildytos pries siuos zingsnius.  
+### 1:
+Viename terminale:  
+`npx hardhat run scripts/deploy.ts --network localhost`
+
+Diegimo metu sukuriama Deal.sol. Terminale pateikiami sutarties, pardavėjo ir pirkėjo adresai.
+
+### 2:
+**SVARBU:**
+- Gautas sutarties adresas TURI BUTI įrašomas be kabliataskiu ar papildomu simboliu į projekto šaknyje esantį .env failą:  
+`VITE_DEAL_ADDRESS=0x...`  
+- Sutarties ABI gaunamas iš Hardhat kompiliavimo metu sugeneruoto artefakto:
+`artifacts/contracts/Deal.sol/Deal.json`  
+Si reikia nukopijuoti i `frontend/src/abi` ir tik tuomet testi zingsnius.
+
+### 3:
+Lokalus tinklas paleidziamas (rekomenduoju) atskirame terminale - esme yra tureti 2 terminalus atidarytus:
+`npx hardhat node`
+
+### 4:
+Sąsaja paleidžiama ne tinklo terminale:  
+`npm run dev`
+
+Naršyklėje atidaromas Vite pateiktas adresas (paprastai http://localhost:5173).  
+Sioje vietoje bus tikrinama MetaMask paskyra (wallet), kurios prijungtos prie tinklo.
+
+# Demonstracijos paleidimas nuo pradinės būsenos
+
+1. Sustabdyti anksčiau paleistą Hardhat tinklą `(Ctrl + C)` terminale.
+2. Iš naujo paleisti `npx hardhat node`.
+3. Iš naujo įdiegti sutartį komanda `npx hardhat run scripts/deploy.ts --network localhost`.
+4. Atnaujinti .env faile esantį `VITE_DEAL_ADDRESS` nauju sutarties adresu.
+5. Paleisti interneto sąsają su `npm run dev`.
+6. MetaMask pasirinkti pardavėjo, pirkėjo arba kurjerio paskyrą.
+
+# Testų paleidimas
+
+Projekto testai paleidžiami komanda:
+`npx hardhat test`
 
 # DApp architektura
 - Statinis smart contract adresas + ABI
 
 ## Technologijos
 
-- React + TypeScript + Vite – vartotojo sąsaja.
-- ethers.js – ryšiui su smart contract (Deal.sol).
+- Solidity (0.8.30);
+- React (19.3.1) + TypeScript (~7.0.2) + Vite (8.4.3)- vartotojo sąsajai.
+- ethers.js (6.17.0) – ryšiui su smart contract (Deal.sol).
 - MetaMask – piniginės prijungimui ir operacijų pasirašymui.
-- Hardhat – lokaliam tinklui.
+- Hardhat 3 – lokaliam tinklui.
+
+`package.json` galima rasti irankiu versijas.
 
 # Smart Contract - B2C and B2B order fulfillment - v0.1
 `Deal.sol`
@@ -38,6 +89,8 @@ Komandas rasyti sio projekto (idiegto pas jus) pagrindineje direktorijoje
 - Darbas veikia tiesiog vietiniame tinkle su hardhat ir ether.js biblioteka
 - Kiekvienas Buyer turi BuyerType, kuris nusako didele dali taisykliu, taciau sioje versijoje teisingiau, nors vis tiek ne pilnai, ispildytas yra tik B2C tipas.
 - Gincu pabaigos: refunds. Kadangi kontrakte yra laikomi balansai, yra automatiskai paskirstomos lesos ir taip uztikrinamas saugumas 
+
+![alt text](diagrams/B2C_sqd.drawio.png);
 
 ## Main flow
 - Cia pateikiamas pagrindinis sistemos scenarijus, jis is idejos yra panasus i https://medium.com/coinmonks/build-a-smart-contract-to-sell-goods-6cf73609d25 pavyzdi, taciau isplestas.
