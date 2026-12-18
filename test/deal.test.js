@@ -49,7 +49,7 @@ async function preparePaidOrder(deal, seller, buyer, invoiceAmount = 22002n) {
 }
 
 async function prepareConfirmedOrder(deal, seller, buyer, courier, courierAddress) {
-  await preparePaidOrder(deal, seller, buyer, 23020n);
+  await preparePaidOrder(deal, seller, buyer, 22002n);
 
   // Seller confirms order
   await (await deal.connect(seller).confirmOrder(0n, 0n)).wait();

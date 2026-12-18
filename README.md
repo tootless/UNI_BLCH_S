@@ -30,6 +30,7 @@ Kurjerio paskyrą pardavėjas turi užregistruoti per interneto sąsają.
 Svarbu: dependencies (MetaMask ir Hardhat tinklo setup) turi buti ispildytos pries siuos zingsnius.  
 ### 1:
 Viename terminale:  
+`npx hardhat compile`
 `npx hardhat run scripts/deploy.ts --network localhost`
 
 Diegimo metu sukuriama Deal.sol. Terminale pateikiami sutarties, pardavėjo ir pirkėjo adresai.
@@ -70,10 +71,7 @@ Paleidžiami komanda:
 - Yra sukuriamas atskiras testavimo tinklas -> prieš juos paleidžiant nereikia atskirai vykdyti `npx hardhat node`.
 - Kiekvienas testas gauna naują sutarties pavyzdi, todėl vieno testo pakeista būsena netrukdo kitam.
 
-Testai tikrina:
-
-
-## Testu rezultatai pagal uzduoties aprasa:
+## Testu struktura pagal uzduoties aprasa:
 |          Užduoties reikalavimas          |                               Testas                              |
 |:----------------------------------------:|:-----------------------------------------------------------------:|
 | Sėkminga pagrindinio proceso eiga        | whole order fulfillment flow                                      |
@@ -83,6 +81,29 @@ Testai tikrina:
 | Atšaukimo scenarijus                     | buyer cancels an unconfirmed paid order                           |
 | Lėšų apskaita                            | Pagrindinis procesas ir manual dispute and payout accounting      |
 
+## Neigiami testu rezultatai v0.2
+Testai buvo parasyti su originalia logika mintyse, negalvojant apie smart contract galimas klaidas - taip pat, atitinkami klaidu pataisymai palikti v0.3.
+
+Rezultatai:
+```bash
+✔ Deal: whole order fulfillment flow
+
+  ✔ Deal: permissions and invalid data
+
+  1) Deal: incorrect action order and repeated actions
+
+  ✔ Deal: buyer cancels an unconfirmed paid order
+
+  2) Deal: courier permissions and eligibility
+
+  3) Deal: manual dispute and payout accounting
+  ```
+
+Rezultatas `incorrect action order and repeated actions`:
+- claimDelivery() funkcija pakeičia užsakymo būseną į **DELIVERED**, bet nepakeičia siuntos būsenos iš **DELIVERED** į **RECEIVED**. Todėl antras claimDelivery() iškvietimas pagal dabartinę sutarties logiką taip pat sėkmingas.
+
+## Izvalgos
+Testus po pirmo paleidimo reikejo padaryti taip, kad jie specialiai netikrintu kai kuriu logiskai klaidingu vietu, pvz. 
 
 # DApp architektura
 - Statinis smart contract adresas + ABI
