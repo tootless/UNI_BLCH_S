@@ -1,0 +1,16 @@
+{
+  "C:\\Users\\chewi\\Desktop\\UNI\\REPOS\\BLOCKCHAIN\\UNI_BLCH_S\\contracts\\Deal.sol": {
+    "jobHash": "solc-0_8_30-7211ff67ee11902df19dd39d014656262a81ee77",
+    "isolated": false,
+    "compilerType": "solc",
+    "artifactPaths": [
+      "C:\\Users\\chewi\\Desktop\\UNI\\REPOS\\BLOCKCHAIN\\UNI_BLCH_S\\artifacts\\contracts\\Deal.sol\\Deal.json"
+    ],
+    "buildInfoPath": "C:\\Users\\chewi\\Desktop\\UNI\\REPOS\\BLOCKCHAIN\\UNI_BLCH_S\\artifacts\\build-info\\solc-0_8_30-7211ff67ee11902df19dd39d014656262a81ee77.json",
+    "buildInfoOutputPath": "C:\\Users\\chewi\\Desktop\\UNI\\REPOS\\BLOCKCHAIN\\UNI_BLCH_S\\artifacts\\build-info\\solc-0_8_30-7211ff67ee11902df19dd39d014656262a81ee77.output.json",
+    "typeFilePath": "C:\\Users\\chewi\\Desktop\\UNI\\REPOS\\BLOCKCHAIN\\UNI_BLCH_S\\artifacts\\contracts\\Deal.sol\\artifacts.d.ts",
+    "wasm": false,
+    "artifactsDirectory": "C:\\Users\\chewi\\Desktop\\UNI\\REPOS\\BLOCKCHAIN\\UNI_BLCH_S\\artifacts",
+    "emitsTypeDeclarations": true
+  }
+}
