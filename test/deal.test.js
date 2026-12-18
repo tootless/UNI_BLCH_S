@@ -1,105 +1,507 @@
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
-import * as ethers from 'ethers';
+import hre from 'hardhat';
+
+const { ethers } = await hre.network.create();
+
+async function deployDeal(buyerType = 0) {
+  const [seller, buyer, courier, stranger] = await ethers.getSigners();
+
+  const sellerAddress = await seller.getAddress();
+  const buyerAddress = await buyer.getAddress();
+  const courierAddress = await courier.getAddress();
+
+  const deal = await ethers.deployContract('Deal', [buyerAddress, buyerType]);
+  await deal.waitForDeployment();
+
+  return {
+    deal,
+    seller,
+    buyer,
+    courier,
+    stranger,
+    sellerAddress,
+    buyerAddress,
+    courierAddress,
+  };
+}
+
+async function preparePaidOrder(deal, seller, buyer, invoiceAmount = 22002n) {
+  // 1. Seller list product
+  await (await deal.connect(seller).listProduct('Coffee', 10n, 10000n)).wait();
+
+  // 2. Buyer send (create) order
+  await (
+    await deal.connect(buyer).sendOrder(
+      0n,
+      2n,
+      { x: 1000n, y: 1000n, init: true }
+    )
+  ).wait();
+
+  // 3. Seller send invoice
+  await (await deal.connect(seller).sendInvoice(0n)).wait();
+
+  // 4. Buyer pay invoice
+  // 20 000 order total + 1 502 shipping fee + 500 courier fee.
+  await (await deal.connect(buyer).payInvoice(0n, { value: invoiceAmount })).wait();
+}
+
+async function prepareConfirmedOrder(deal, seller, buyer, courier, courierAddress) {
+  await preparePaidOrder(deal, seller, buyer, 23020n);
+
+  // Seller confirms order
+  await (await deal.connect(seller).confirmOrder(0n, 0n)).wait();
+
+  // Seller registers courier
+  // 0 = CourierElligibility.B2C
+  await (await deal.connect(seller).registerCourier(courierAddress, 'Test Courier', 0)).wait();
+
+  // Seller list job
+  await (await deal.connect(seller).listJob(0n, 0n)).wait();
+
+  // Courier claims job
+  await (await deal.connect(courier).assignCourier(0n)).wait();
+}
 
 test('Deal: whole order fulfillment flow', { timeout: 30000 }, async () => {
-  const rpcUrl = 'http://127.0.0.1:8545';
-  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  const {
+    deal,
+    seller,
+    buyer,
+    courier,
+    sellerAddress,
+    courierAddress,
+  } = await deployDeal();
 
-  try {
-    const [seller, buyer, courier] = await Promise.all([
-      provider.getSigner(0),
-      provider.getSigner(1),
-      provider.getSigner(2),
-    ]);
+  // 1. Seller list product
+  await (await deal.listProduct('Coffee', 10n, 10000n)).wait();
 
-    const sellerAddress = await seller.getAddress();
-    const buyerAddress = await buyer.getAddress();
-    const courierAddress = await courier.getAddress();
+  // 2. Buyer send (create) order
+  await (
+    await deal.connect(buyer).sendOrder(
+      0n,
+      2n,
+      { x: 1000n, y: 1000n, init: true }
+    )
+  ).wait();
 
-    const artifact = JSON.parse(
-      await fs.readFile(new URL('../artifacts/contracts/Deal.sol/Deal.json', import.meta.url), 'utf8')
+  // 3. Seller send invoice
+  await (await deal.sendInvoice(0n)).wait();
+
+  // 4. Buyer pay invoice
+  // 20 000 order total + 1 502 shipping fee + 500 courier fee.
+  await (await deal.connect(buyer).payInvoice(0n, { value: 22002n })).wait();
+
+  assert.equal(await deal.orderEscrow(0n), 22002n);
+
+  // Buyer cannot list job
+  await assert.rejects(async () => {
+    await deal.connect(buyer).listJob(0n, 0n);
+  });
+
+  // Seller confirms order
+  await (await deal.confirmOrder(0n, 0n)).wait();
+
+  // Payout management
+  assert.equal(await deal.payouts(sellerAddress), 21502n);
+  assert.equal(await deal.orderEscrow(0n), 500n);
+
+  // 6. Seller registers courier
+  // 0 = CourierElligibility.B2C
+  await (await deal.registerCourier(courierAddress, 'Test Courier', 0)).wait();
+
+  // 7. Seller list job
+  await (await deal.listJob(0n, 0n)).wait();
+
+  // 8. Courier claims job
+  await (await deal.connect(courier).assignCourier(0n)).wait();
+
+  // Payout management
+  assert.equal(await deal.payouts(courierAddress), 500n);
+  assert.equal(await deal.orderEscrow(0n), 0n);
+
+  // 9. Courier begin
+  await (await deal.connect(courier).beginDelivery(0n)).wait();
+
+  // 10. Courier deliver
+  await (await deal.connect(courier).completeDelivery(0n, 0n)).wait();
+
+  // 11. Buyer confirm delivered
+  await (await deal.connect(buyer).claimDelivery(0n, 0n)).wait();
+
+  // 12. Seller complete order
+  await (await deal.completeOrder(0n)).wait();
+
+  // Status and payout checks
+  const order = await deal.getOrder(0n);
+
+  assert.equal(order.status, 3n); // COMPLETE
+  assert.equal(await deal.payouts(sellerAddress), 21502n);
+  assert.equal(await deal.payouts(courierAddress), 500n);
+  assert.equal(await deal.orderEscrow(0n), 0n);
+
+  // Seller releases payment
+  await (await deal.connect(seller).releasePayment(0n)).wait();
+
+  // Courier releases payment
+  await (await deal.connect(courier).releasePayment(0n)).wait();
+
+  // Payouts have been transferred
+  assert.equal(await deal.payouts(sellerAddress), 0n);
+  assert.equal(await deal.payouts(courierAddress), 0n);
+  assert.equal(await deal.orderPaidOut(0n, sellerAddress), true);
+  assert.equal(await deal.orderPaidOut(0n, courierAddress), true);
+  assert.equal(await ethers.provider.getBalance(await deal.getAddress()), 0n);
+});
+
+test('Deal: permissions and invalid data', { timeout: 30000 }, async () => {
+  const {
+    deal,
+    seller,
+    buyer,
+    stranger,
+  } = await deployDeal();
+
+  // Non-seller cannot list a product
+  await assert.rejects(async () => {
+    await deal.connect(stranger).listProduct('Coffee', 10n, 10000n);
+  });
+
+  // Buyer cannot list a product
+  await assert.rejects(async () => {
+    await deal.connect(buyer).listProduct('Coffee', 10n, 10000n);
+  });
+
+  // Seller cannot list product with zero stock
+  await assert.rejects(async () => {
+    await deal.connect(seller).listProduct('Coffee', 0n, 10000n);
+  });
+
+  // Seller cannot list product with zero price
+  await assert.rejects(async () => {
+    await deal.connect(seller).listProduct('Coffee', 10n, 0n);
+  });
+
+  // Seller cannot list product with empty name
+  await assert.rejects(async () => {
+    await deal.connect(seller).listProduct('', 10n, 10000n);
+  });
+
+  await (await deal.connect(seller).listProduct('Coffee', 10n, 10000n)).wait();
+
+  // Seller cannot send order
+  await assert.rejects(async () => {
+    await deal.connect(seller).sendOrder(
+      0n,
+      2n,
+      { x: 1000n, y: 1000n, init: true }
     );
+  });
 
-    // Idiegimas 0 = BuyerType.B2C
-    const factory = new ethers.ContractFactory(artifact.abi, artifact.bytecode, seller);
+  // Stranger cannot send order
+  await assert.rejects(async () => {
+    await deal.connect(stranger).sendOrder(
+      0n,
+      2n,
+      { x: 1000n, y: 1000n, init: true }
+    );
+  });
 
-    const deal = await factory.deploy(buyerAddress, 0);
-    await deal.waitForDeployment();
+  // Buyer cannot order unavailable product
+  await assert.rejects(async () => {
+    await deal.connect(buyer).sendOrder(
+      1n,
+      1n,
+      { x: 1000n, y: 1000n, init: true }
+    );
+  });
 
-    // 1. Seller list product
-    await (await deal.listProduct('Coffee', 10n, 10000n)).wait();
+  // Buyer cannot order zero quantity
+  await assert.rejects(async () => {
+    await deal.connect(buyer).sendOrder(
+      0n,
+      0n,
+      { x: 1000n, y: 1000n, init: true }
+    );
+  });
 
-    // 2. Buyer send (create) order
-    await (
-      await deal.connect(buyer).sendOrder(
-        0n,
-        2n,
-        { x: 1000n, y: 1000n, init: true }
-      )
-    ).wait();
+  // Buyer cannot order more than available stock
+  await assert.rejects(async () => {
+    await deal.connect(buyer).sendOrder(
+      0n,
+      11n,
+      { x: 1000n, y: 1000n, init: true }
+    );
+  });
 
-    // 3. Seller send invoice
-    await (await deal.sendInvoice(0n)).wait();
+  // Buyer cannot use invalid location
+  await assert.rejects(async () => {
+    await deal.connect(buyer).sendOrder(
+      0n,
+      1n,
+      { x: 1000n, y: 1000n, init: false }
+    );
+  });
 
-    // 4. Buyer pay invoice
-    // 20 000 order total + 1 502 shipping fee + 500 courier fee.
-    await (await deal.connect(buyer).payInvoice(0n, { value: 22002n })).wait();
+  // Only seller can register courier
+  await assert.rejects(async () => {
+    await deal.connect(buyer).registerCourier(
+      await stranger.getAddress(),
+      'Test Courier',
+      0
+    );
+  });
 
-    assert.equal(await deal.orderEscrow(0n), 22002n);
+  // Seller cannot register zero address
+  await assert.rejects(async () => {
+    await deal.connect(seller).registerCourier(
+      ethers.ZeroAddress,
+      'Test Courier',
+      0
+    );
+  });
+});
 
-    // Buyer cannot list job
-    await assert.rejects(async () => {
-      await deal.connect(buyer).listJob(0n, 0n);
-    });
+test('Deal: incorrect action order and repeated actions', { timeout: 30000 }, async () => {
+  const {
+    deal,
+    seller,
+    buyer,
+    courier,
+    courierAddress,
+  } = await deployDeal();
 
-    // Seller confirms order
-    await (await deal.confirmOrder(0n, 0n)).wait();
-    // Payout management
-    assert.equal(await deal.payouts(sellerAddress), 21502n);
-    assert.equal(await deal.orderEscrow(0n), 500n);
+  await (await deal.connect(seller).listProduct('Coffee', 10n, 10000n)).wait();
 
-    // 6. Seller registers courier 
-    // 0 = CourierElligibility.B2C
-    await (await deal.registerCourier(courierAddress, 'Test Courier', 0)).wait();
+  await (
+    await deal.connect(buyer).sendOrder(
+      0n,
+      2n,
+      { x: 1000n, y: 1000n, init: true }
+    )
+  ).wait();
 
-    // 7. Seller list job
-    await (await deal.listJob(0n, 0n)).wait();
+  // Seller cannot confirm order before sending invoice
+  await assert.rejects(async () => {
+    await deal.connect(seller).confirmOrder(0n, 0n);
+  });
 
-    // 8. Courier claims job
-    await (await deal.connect(courier).assignCourier(0n)).wait();
-    // Payout management
-    assert.equal(await deal.payouts(courierAddress), 500n);
-    assert.equal(await deal.orderEscrow(0n), 0n);
+  // Seller cannot list job before order is confirmed
+  await assert.rejects(async () => {
+    await deal.connect(seller).listJob(0n, 0n);
+  });
 
-    // 9. Courier begin
-    await (
-      await deal.connect(courier).beginDelivery(0n)
-    ).wait();
+  await (await deal.connect(seller).sendInvoice(0n)).wait();
 
-    // 10. Courier deliver
-    await (
-      await deal.connect(courier).completeDelivery(0n,0n)
-    ).wait();
+  // Buyer cannot pay incorrect amount
+  await assert.rejects(async () => {
+    await deal.connect(buyer).payInvoice(0n, { value: 22001n });
+  });
 
-    // 11. Buyer confirm delivered
-    await (
-      await deal.connect(buyer).claimDelivery(0n,0n)
-    ).wait();
+  // Buyer cannot pay invoice that does not exist
+  await assert.rejects(async () => {
+    await deal.connect(buyer).payInvoice(1n, { value: 22002n });
+  });
 
-    // 12. Seller complete order
-    await (await deal.completeOrder(0n)).wait();
+  await (await deal.connect(buyer).payInvoice(0n, { value: 22002n })).wait();
 
-    // Status and payout checks
-    const order = await deal.orders(0n);
+  // Buyer cannot pay the same invoice twice
+  await assert.rejects(async () => {
+    await deal.connect(buyer).payInvoice(0n, { value: 22002n });
+  });
 
-    assert.equal(order.status, 3n); // COMPLETE
-    assert.equal(await deal.payouts(sellerAddress), 21502n);
-    assert.equal(await deal.payouts(courierAddress), 500n);
-    assert.equal(await deal.orderEscrow(0n), 0n);
+  await (await deal.connect(seller).confirmOrder(0n, 0n)).wait();
 
-  } finally {
-    await provider.destroy();
-  }
+  // Seller cannot confirm the same order twice
+  await assert.rejects(async () => {
+    await deal.connect(seller).confirmOrder(0n, 0n);
+  });
+
+  // Seller cannot confirm order with incorrect product id
+  await assert.rejects(async () => {
+    await deal.connect(seller).confirmOrder(1n, 0n);
+  });
+
+  // Courier cannot claim job before it is listed
+  await (await deal.connect(seller).registerCourier(courierAddress, 'Test Courier', 0)).wait();
+
+  await assert.rejects(async () => {
+    await deal.connect(courier).assignCourier(0n);
+  });
+
+  await (await deal.connect(seller).listJob(0n, 0n)).wait();
+
+  await (await deal.connect(courier).assignCourier(0n)).wait();
+
+  // Courier cannot claim the same job twice
+  await assert.rejects(async () => {
+    await deal.connect(courier).assignCourier(0n);
+  });
+
+  // Courier cannot begin delivery twice
+  await (await deal.connect(courier).beginDelivery(0n)).wait();
+
+  await assert.rejects(async () => {
+    await deal.connect(courier).beginDelivery(0n);
+  });
+
+  // Courier cannot complete delivery before it has begun again
+  await (await deal.connect(courier).completeDelivery(0n, 0n)).wait();
+
+  await assert.rejects(async () => {
+    await deal.connect(courier).completeDelivery(0n, 0n);
+  });
+
+  // Buyer cannot claim delivery twice
+  await (await deal.connect(buyer).claimDelivery(0n, 0n)).wait();
+
+  await assert.rejects(async () => {
+    await deal.connect(buyer).claimDelivery(0n, 0n);
+  });
+
+  await (await deal.connect(seller).completeOrder(0n)).wait();
+
+  // Seller cannot complete the same order twice
+  await assert.rejects(async () => {
+    await deal.connect(seller).completeOrder(0n);
+  });
+});
+
+test('Deal: buyer cancels an unconfirmed paid order', { timeout: 30000 }, async () => {
+  const {
+    deal,
+    seller,
+    buyer,
+  } = await deployDeal();
+
+  await preparePaidOrder(deal, seller, buyer);
+
+  assert.equal(await deal.orderEscrow(0n), 22002n);
+  assert.equal(await ethers.provider.getBalance(await deal.getAddress()), 22002n);
+
+  // Buyer cancels order before seller confirms it
+  await (await deal.connect(buyer).cancelUnconfirmedOrder(0n)).wait();
+
+  const order = await deal.getOrder(0n);
+  const invoice = await deal.getInvoice(0n);
+
+  assert.equal(order.status, 5n); // CANCELLED
+  assert.equal(invoice.status, 3n); // CANCELLED
+  assert.equal(await deal.orderEscrow(0n), 0n);
+  assert.equal(await ethers.provider.getBalance(await deal.getAddress()), 0n);
+
+  // Buyer cannot cancel the same order twice
+  await assert.rejects(async () => {
+    await deal.connect(buyer).cancelUnconfirmedOrder(0n);
+  });
+
+  // Seller cannot confirm cancelled order
+  await assert.rejects(async () => {
+    await deal.connect(seller).confirmOrder(0n, 0n);
+  });
+});
+
+test('Deal: courier permissions and eligibility', { timeout: 30000 }, async () => {
+  const {
+    deal,
+    seller,
+    buyer,
+    courier,
+    stranger,
+    courierAddress,
+  } = await deployDeal(1); // 1 = BuyerType.B2B
+
+  await preparePaidOrder(deal, seller, buyer);
+
+  await (await deal.connect(seller).confirmOrder(0n, 0n)).wait();
+
+  // Seller registers a B2C courier
+  // 0 = CourierElligibility.B2C
+  await (await deal.connect(seller).registerCourier(courierAddress, 'Test Courier', 0)).wait();
+
+  await (await deal.connect(seller).listJob(0n, 0n)).wait();
+
+  // Stranger cannot claim courier job
+  await assert.rejects(async () => {
+    await deal.connect(stranger).assignCourier(0n);
+  });
+
+  // B2C courier cannot take a B2B order
+  await assert.rejects(async () => {
+    await deal.connect(courier).assignCourier(0n);
+  });
+
+  // Buyer cannot begin delivery
+  await assert.rejects(async () => {
+    await deal.connect(buyer).beginDelivery(0n);
+  });
+});
+
+test('Deal: manual dispute and payout accounting', { timeout: 30000 }, async () => {
+  const {
+    deal,
+    seller,
+    buyer,
+    courier,
+    sellerAddress,
+    buyerAddress,
+    courierAddress,
+  } = await deployDeal();
+
+  await prepareConfirmedOrder(deal, seller, buyer, courier, courierAddress);
+
+  // Payout management before dispute
+  assert.equal(await deal.payouts(sellerAddress), 21502n);
+  assert.equal(await deal.payouts(courierAddress), 500n);
+
+  // Buyer opens dispute
+  // 4 = DisputeReason.OTHER
+  await (await deal.connect(buyer).disputeOrder(0n, 4)).wait();
+
+  // Dispute cannot be opened twice
+  await assert.rejects(async () => {
+    await deal.connect(buyer).disputeOrder(0n, 4);
+  });
+
+  // Review dispute
+  await (await deal.reviewDispute(0n)).wait();
+
+  // Buyer submits additional information
+  await (await deal.connect(buyer).submitDisputeInfo(
+    0n,
+    'The received product does not match the order.',
+    'https://example.com/evidence'
+  )).wait();
+
+  // Buyer cannot submit information twice
+  await assert.rejects(async () => {
+    await deal.connect(buyer).submitDisputeInfo(
+      0n,
+      'Additional information',
+      ''
+    );
+  });
+
+  // Seller approves refund
+  await (await deal.connect(seller).resolveManualDispute(0n, true)).wait();
+
+  // Payouts are transferred from seller and courier to buyer's accounting balance
+  assert.equal(await deal.payouts(sellerAddress), 0n);
+  assert.equal(await deal.payouts(courierAddress), 0n);
+  assert.equal(await deal.payouts(buyerAddress), 22002n);
+
+  // Contract still holds the funds until a valid withdrawal is possible
+  assert.equal(await ethers.provider.getBalance(await deal.getAddress()), 22002n);
+
+  // Disputed order cannot release payment
+  await assert.rejects(async () => {
+    await deal.connect(buyer).releasePayment(0n);
+  });
+
+  // Seller cannot resolve the same dispute twice
+  await assert.rejects(async () => {
+    await deal.connect(seller).resolveManualDispute(0n, true);
+  });
 });

@@ -62,13 +62,31 @@ Sioje vietoje bus tikrinama MetaMask paskyra (wallet), kurios prijungtos prie ti
 5. Paleisti interneto sąsają su `npm run dev`.
 6. MetaMask pasirinkti pardavėjo, pirkėjo arba kurjerio paskyrą.
 
-# Testų paleidimas
+# Automatiniai testai
 
-Projekto testai paleidžiami komanda:
-`npx hardhat test`
+Paleidžiami komanda:
+`npx hardhat test`  
+
+- Yra sukuriamas atskiras testavimo tinklas -> prieš juos paleidžiant nereikia atskirai vykdyti `npx hardhat node`.
+- Kiekvienas testas gauna naują sutarties pavyzdi, todėl vieno testo pakeista būsena netrukdo kitam.
+
+Testai tikrina:
+
+
+## Testu rezultatai pagal uzduoties aprasa:
+|          Užduoties reikalavimas          |                               Testas                              |
+|:----------------------------------------:|:-----------------------------------------------------------------:|
+| Sėkminga pagrindinio proceso eiga        | whole order fulfillment flow                                      |
+| Dalyvių teisės ir svetimos paskyros      | permissions and invalid data, courier permissions and eligibility |
+| Netinkami duomenys                       | permissions and invalid data                                      |
+| Veiksmų tvarka ir pakartotiniai veiksmai | incorrect action order and repeated actions                       |
+| Atšaukimo scenarijus                     | buyer cancels an unconfirmed paid order                           |
+| Lėšų apskaita                            | Pagrindinis procesas ir manual dispute and payout accounting      |
+
 
 # DApp architektura
 - Statinis smart contract adresas + ABI
+
 
 ## Technologijos
 
