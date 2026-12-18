@@ -65,6 +65,51 @@ Sioje vietoje bus tikrinama MetaMask paskyra (wallet), kurios prijungtos prie ti
 
 # Versijos 0.3 pakeitimai
 
+## Transakcijų ir gas sąnaudų analizė
+Analizuotos sios operacijos:  
+1. listProduct() – pardavėjas įregistruoja produktą.
+2. sendOrder() – pirkėjas sukuria užsakymą.
+3. sendInvoice() – pardavėjas išrašo sąskaitą.
+4. payInvoice() – pirkėjas apmoka sąskaitą.
+5. getOrder() – nuskaitomi užsakymo duomenys per eth_call.
+
+Aktualus transakciju duomenys:  
+- Kiekis: 2
+- Vieneto kaina: 10 000 wei
+- Pristatymo mokestis: 1 502 wei
+- Kurjerio mokestis: 500 wei
+- Bendra sąskaitos suma: 22 002 wei
+
+## Rezultatai
+
+Gas reikšmės gautos iš patvirtintų transakcijų kvitų (`transaction receipts`)  
+Galima tiesiog paleisti ir be tinklo:
+```bash
+npx hardhat test test/deal.gas.test.js
+```
+
+## Transakcijų gas analizė
+
+| Sutarties funkcija | Kokius duomenis keicia | Faktiskai sunaudotas gas (`gasUsed`) |
+|---|---|---:|
+| `listProduct()` | Sukuria produkta su, turi pav., kieki, kaina, padidina `productseq`. | **141296** |
+| `sendOrder()` | Sukuria uzsakyma ir siunta, iraso pirkeja, kieki, vieta, mokescius, buseną. Padidina `orderseq` ir `shipmentseq`. | **514195**|
+| `sendInvoice()` | Sukuria sąskaitą, susieja ją su uzsakymu, iraso suma, mokejimo termina. |    **177466** |
+| `payInvoice()` | Pakeicia sąskaitos būseną į `PAID` ir iraso gauta ETH suma t uzsakymo balansa (`orderEscrow`). | **64453** |
+| `confirmOrder()` | Pakeicia uzsakymo busena i `CONFIRMED`, sumazina produkto likuti, paskirsto seller priklausancia suma. | **105634** |
+
+## Duomenų skaitymas per eth_call
+
+Duomenų skaitymui panaudota funkcija:
+`getOrder(0)`
+
+Ji grąžina užsakymo informaciją. Kadangi funkcija yra pažymėta `view`, ji tik skaito išmaniosios sutarties būseną ir jos nekeičia (readonly).
+
+Dėl to vartotojui nereikia mokėti, nors ir skaičiavimai kažkada įvyko. Nes reader neatlieka skaičiavimų, tik writer.
+
+## Paleidimas
+`npx hardhat test test/deal.gas.test.js`
+
 ## 1. Smart contract logikos klaidos
 ### ChatGPT Free modelio isskirtos pagrindines logikos problemos
 1. Pakartotinis pristatymo patvirtinimas. claimDelivery() pakeičia tik užsakymo būseną, bet ne siuntos būseną į RECEIVED. Dėl to pirkėjas gali patvirtinti tą pačią siuntą kelis kartus.
@@ -75,7 +120,7 @@ Sioje vietoje bus tikrinama MetaMask paskyra (wallet), kurios prijungtos prie ti
 
 TLDR: Klaidos yra busenu valdyme (ypac gincu handling ir payment withdrawal) ir requirement patikrinimuose (ju per mazai, neapima visu svarbiu dalyku).
 
-## 2. Automatiniu testu klaidos
+## 2. Automatiniu testu klaidos - v0.3
 Tikslas: isplesti testus, kad veiktu su istaisyta logika (plius patikrintu kai kuriuos konkrecius ivykius is pataisytu)
 
 ### Izvalgos, rezultatai
@@ -88,22 +133,37 @@ Uzklausa buvo labai iprasta
 # Automatiniai testai
 
 Paleidžiami komanda:
-`npx hardhat test`  
+`npx hardhat test test/deal.gas.test.js`  
 
 - Yra sukuriamas atskiras testavimo tinklas -> prieš juos paleidžiant nereikia atskirai vykdyti `npx hardhat node`.
 - Kiekvienas testas gauna naują sutarties pavyzdi, todėl vieno testo pakeista būsena netrukdo kitam.
 
-## Testu aprasas v0.3:
-
-
 ## Testu rezultatai v0.3
 
 Rezultatai:
+```bash
+  ✔ Deal: whole order fulfillment flow (96ms)
 
+  ✔ Deal: payouts are released per order
+
+  ✔ Deal: permissions and invalid data
+
+  ✔ Deal: incorrect action order and repeated actions
+
+  ✔ Deal: buyer cancels an unconfirmed paid order
+
+  ✔ Deal: courier permissions and eligibility
+
+  ✔ Deal: manual dispute and payout accounting
+
+
+7 passing (7 nodejs)
+```
+
+Taigi, pasiteisino.
 
 # DApp architektura
 - Statinis smart contract adresas + ABI
-
 
 ## Technologijos
 
