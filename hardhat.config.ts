@@ -1,10 +1,11 @@
 import { defineConfig } from "hardhat/config";
-// hardhat injections with npm
 import hardhatEthers from "@nomicfoundation/hardhat-ethers";
-import hardhatNodeTestRunner from "@nomicfoundation/hardhat-node-test-runner";
+import { configVariable } from "hardhat/config";
+import "dotenv/config";
 
 export default defineConfig({
-  plugins: [hardhatEthers, hardhatNodeTestRunner],
+  plugins: [hardhatEthers],
+
   solidity: {
     version: "0.8.30",
     settings: {
@@ -14,4 +15,13 @@ export default defineConfig({
       },
     },
   },
-})
+
+  networks: {
+    sepolia: {
+      type: "http",
+      chainType: "l1",
+      url: configVariable("SEPOLIA_RPC_URL"),
+      accounts: [configVariable("SEPOLIA_PRIVATE_KEY")],
+    },
+  },
+});

@@ -296,12 +296,12 @@ contract Deal {
     mapping(address => uint) public payouts;
 
     // Sequences aka ids
-    uint orderseq;
-    uint invoiceseq;
-    uint productseq;
-    uint shipmentseq;
-    uint disputeseq;
-    uint courierseq;
+    uint public orderseq;
+    uint public invoiceseq;
+    uint public productseq;
+    uint public shipmentseq;
+    uint public disputeseq;
+    uint public courierseq;
 
 /// View functions
 
@@ -610,43 +610,6 @@ function getCounters() external view returns (
         shipmentseq++;
     }
 
-    // (2.1) Seller confirms order and non-courier payouts are assigned from the escrow balance
-    function confirmOrder(uint product_id, uint order_id) public {
-        require(msg.sender == seller.addr);
-
-        Order storage o = orders[order_id];
-        require(o.init, "Order does not exist");
-        require(o.status == OrderStatus.PENDING, "Order not pending");
-        require(o.product_id == product_id, "Incorrect product");
-
-        uint invoice_id = orderInvoiceId[order_id];
-        Invoice storage invoice = invoices[invoice_id];
-
-        require(invoice.init, "Invoice does not exist");
-        require(invoice.order_id == order_id, "Incorrect invoice");
-        require(invoice.status == InvoiceStatus.PAID, "Order has not been paid");
-        require(products[product_id].init, "Product does not exist");
-        require(products[product_id].stock >= o.quantity, "Not enough stock");
-        
-        // Reallocate payments to payouts
-        uint seller_amount = o.total + o.order_shipment.total;
-        uint courier_amount = o.order_shipment.courier_fee;
-        require(orderEscrow[order_id] == seller_amount + courier_amount,
-                "Incorrect escrow balance");
-        
-        // Now confirm, stock, payout and state changes
-        products[product_id].stock -= o.quantity;
-
-        // Courier not assigned yet, just transfer order total and shipment price
-        payouts[seller.addr] += seller_amount;
-        orderPayouts[order_id][seller.addr] += seller_amount;
-        orderEscrow[order_id] -= seller_amount;
-
-        o.status = OrderStatus.CONFIRMED;
-
-        emit OrderConfirmed(order_id);
-    }
-
     // (3) Seller sends invoice
     function sendInvoice(uint order_id) public {
         require(msg.sender == seller.addr, "Only seller");
@@ -659,50 +622,21 @@ function getCounters() external view returns (
         uint shipping_fee = orders[order_id].order_shipment.total;
         uint invoice_total = orders[order_id].total + courier_fee + shipping_fee;
 
-        invoices[invoiceseq] = Invoice(invoiceseq, order_id, invoice_total, block.timestamp, block.timestamp + 1 days,
-                                       InvoiceStatus.UNPAID, true);
+        invoices[invoiceseq] = Invoice(
+            invoiceseq,
+            order_id,
+            invoice_total,
+            block.timestamp,
+            block.timestamp + 1 days,
+            InvoiceStatus.UNPAID,
+            true
+        );
+
         orderInvoiceId[order_id] = invoiceseq;
         invoiceCreated[order_id] = true;
 
         emit InvoiceSent(invoiceseq, order_id, orders[order_id].buyer_addr);
         invoiceseq++;
-    }
-
-    // (3.1*) Buyer cancels unconfirmed order
-    function cancelUnconfirmedOrder(uint order_id) external onlyBuyer {
-        Order storage o = orders[order_id];
-
-        require(o.init, 
-                "Order does not exist");
-        require(o.buyer_addr == msg.sender, 
-                "Not your order");
-        require(o.status == OrderStatus.PENDING,
-                "Order is not pending");
-
-        uint invoice_id = orderInvoiceId[order_id];
-        Invoice storage invoice = invoices[invoice_id];
-
-        require(invoice.init, "Invoice does not exist");
-        require(invoice.order_id == order_id && orderInvoiceId[order_id] == invoice_id,
-                "Incorrect invoice");
-        require(invoice.status == InvoiceStatus.PAID,
-                "Invoice has not been paid");
-
-        uint full_refund = orderEscrow[order_id];
-        require(full_refund == invoice.total,
-                "Incorrect refund amount");
-
-        o.status = OrderStatus.CANCELLED;
-        invoice.status = InvoiceStatus.CANCELLED;
-        orderEscrow[order_id] = 0;
-
-        // Refund buyer
-        (bool success, ) = payable(msg.sender).call{value: full_refund}("");
-
-        require(success, 
-                "Refund transfer failed");
-
-        emit OrderCancelled(order_id, msg.sender, full_refund);
     }
 
     // (3.1) Buyer pays invoice -> payment is held
@@ -728,6 +662,81 @@ function getCounters() external view returns (
         orderEscrow[order_id] += msg.value;
 
         emit InvoicePaid(invoice_id, msg.value, buyer.addr);
+    }
+
+    // (4*) Buyer cancels unconfirmed order
+    function cancelUnconfirmedOrder(uint order_id) external onlyBuyer {
+        Order storage o = orders[order_id];
+
+        require(o.init, "Order does not exist");
+        require(o.buyer_addr == msg.sender, "Not your order");
+        require(o.status == OrderStatus.PENDING, "Order is not pending");
+
+        uint invoice_id = orderInvoiceId[order_id];
+        Invoice storage invoice = invoices[invoice_id];
+
+        require(invoice.init, "Invoice does not exist");
+        require(invoice.order_id == order_id, "Incorrect invoice");
+        require(invoice.status == InvoiceStatus.PAID, "Invoice has not been paid");
+
+        uint full_refund = orderEscrow[order_id];
+        require(full_refund == invoice.total, "Incorrect refund amount");
+
+        // Update state before transferring ETH
+        o.status = OrderStatus.CANCELLED;
+        invoice.status = InvoiceStatus.CANCELLED;
+        orderEscrow[order_id] = 0;
+
+        // Refund buyer
+        (bool success, ) = payable(msg.sender).call{value: full_refund}("");
+        require(success, "Refund transfer failed");
+
+        emit OrderCancelled(order_id, msg.sender, full_refund);
+    }
+
+    // (4.) Seller confirms order and non-courier payouts are assigned
+    function confirmOrder(uint product_id, uint order_id) public {
+        require(msg.sender == seller.addr);
+
+        Order storage o = orders[order_id];
+
+        require(o.init, "Order does not exist");
+        require(o.status == OrderStatus.PENDING, "Order not pending");
+        require(o.product_id == product_id, "Incorrect product");
+
+        // Check invoice payment
+        require(invoiceCreated[order_id], "Invoice does not exist");
+
+        uint invoice_id = orderInvoiceId[order_id];
+        Invoice storage invoice = invoices[invoice_id];
+
+        require(invoice.init, "Invoice does not exist");
+        require(invoice.order_id == order_id, "Incorrect invoice");
+        require(invoice.status == InvoiceStatus.PAID, "Invoice not paid");
+
+        // Check product stock
+        require(products[product_id].init, "Product does not exist");
+        require(products[product_id].stock >= o.quantity, "Not enough stock");
+
+        // Check escrow balance
+        uint seller_amount = o.total + o.order_shipment.total;
+        uint courier_amount = o.order_shipment.courier_fee;
+
+        require(orderEscrow[order_id] == seller_amount + courier_amount,
+                "Incorrect escrow balance");
+
+        // Update stock
+        products[product_id].stock -= o.quantity;
+
+        // Allocate seller payout
+        payouts[seller.addr] += seller_amount;
+        orderPayouts[order_id][seller.addr] += seller_amount;
+        orderEscrow[order_id] -= seller_amount;
+
+        // Confirm order
+        o.status = OrderStatus.CONFIRMED;
+
+        emit OrderConfirmed(order_id);
     }
 
     // (5) Seller lists Courier job

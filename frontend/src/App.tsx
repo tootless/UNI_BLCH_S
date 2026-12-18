@@ -5,6 +5,7 @@ import "./App.css";
 
 const DEAL_ADDRESS = import.meta.env.VITE_DEAL_ADDRESS;
 const ABI = DealArtifact.abi;
+const SEPOLIA_CHAIN_ID = 11155111n;
 
 type Role = "seller" | "buyer" | "other";
 
@@ -49,8 +50,8 @@ function App() {
       const provider = new BrowserProvider(window.ethereum);
       const network = await provider.getNetwork();
 
-      if (network.chainId !== 31337n) {
-        setMessage("Prijunkite MetaMask prie Hardhat Local tinklo.");
+      if (network.chainId !== SEPOLIA_CHAIN_ID) {
+        setMessage("Prijunkite MetaMask prie Sepolia tinklo.");
         return;
       }
 
@@ -116,83 +117,73 @@ function App() {
 
 
   async function connectWallet() {
-    try {
-      if (!window.ethereum) {
-        throw new Error("Pirmiausia įsidiekite MetaMask.");
-      }
-
-      if (!DEAL_ADDRESS) {
-        throw new Error("Trūksta VITE_DEAL_ADDRESS .env faile.");
-      }
-
-      const rawAddress = DEAL_ADDRESS.trim();
-
-      if (!/^0x[0-9a-fA-F]{40}$/.test(rawAddress.toLowerCase())) {
-        throw new Error("Neteisingas sutarties adresas.");
-      }
-
-      const contractAddress = getAddress(rawAddress);
-
-      try {
-        await window.ethereum.request({
-          method: "wallet_switchEthereumChain",
-          params: [{ chainId: "0x7a69" }],
-        });
-      } catch (error: any) {
-        if (error.code === 4902) {
-          await window.ethereum.request({
-            method: "wallet_addEthereumChain",
-            params: [{
-              chainId: "0x7a69",
-              chainName: "Hardhat Local",
-              nativeCurrency: {
-                name: "Ether",
-                symbol: "ETH",
-                decimals: 18,
-              },
-              rpcUrls: ["http://127.0.0.1:8545"],
-            }],
-          });
-        } else {
-          throw error;
-        }
-      }
-
-      const accounts = await window.ethereum.request({
-        method: "eth_requestAccounts",
-      }) as string[];
-
-      if (!accounts.length) {
-        throw new Error("MetaMask paskyra nepasirinkta.");
-      }
-
-      const provider = new BrowserProvider(window.ethereum);
-      const code = await provider.getCode(contractAddress);
-
-      if (code === "0x") {
-        throw new Error("Nurodytu adresu sutarties nėra.");
-      }
-
-      await updateWallet(accounts[0]);
-    } catch (error: any) {
-      console.error(error);
-      setMessage(error.shortMessage || error.message || "Prisijungimo klaida.");
+  try {
+    if (!window.ethereum) {
+      throw new Error("Pirmiausia įsidiekite MetaMask.");
     }
+
+    if (!DEAL_ADDRESS) {
+      throw new Error("Trūksta VITE_DEAL_ADDRESS .env faile.");
+    }
+
+    const rawAddress = DEAL_ADDRESS.trim();
+
+    if (!/^0x[0-9a-fA-F]{40}$/.test(rawAddress)) {
+      throw new Error("Neteisingas sutarties adresas.");
+    }
+
+    const contractAddress = getAddress(rawAddress);
+
+    const accounts = await window.ethereum.request({
+      method: "eth_requestAccounts",
+    }) as string[];
+
+    if (!accounts.length) {
+      throw new Error("MetaMask paskyra nepasirinkta.");
+    }
+
+    const provider = new BrowserProvider(window.ethereum);
+    const network = await provider.getNetwork();
+
+    if (network.chainId !== SEPOLIA_CHAIN_ID) {
+      setMessage("MetaMask pasirinkite Sepolia tinklą ir bandykite dar kartą.");
+      return;
+    }
+
+    const code = await provider.getCode(contractAddress);
+
+    if (code === "0x") {
+      throw new Error(
+        "Nurodytu adresu Sepolia tinkle sutarties nėra. Patikrinkite VITE_DEAL_ADDRESS."
+      );
+    }
+
+    await updateWallet(accounts[0]);
+
+  } catch (error: any) {
+    console.error(error);
+    setMessage(
+      error.shortMessage || error.message || "Prisijungimo klaida."
+    );
   }
+}
 
 
   async function loadData(instance = contract) {
     if (!instance) return;
 
     try {
-      const counters = await instance.getCounters();
+      const productCount = await instance.productseq();
+      const orderCount = await instance.orderseq();
+      const invoiceCount = await instance.invoiceseq();
 
       const productList = [];
       const orderList = [];
       const invoiceList = [];
 
-      for (let i = 0; i < Number(counters[0]); i++) {
+      for (let i = 0; i < Number(productCount); i++) {
         const p = await instance.getProduct(i);
+
         productList.push({
           id: Number(p[0]),
           name: p[1],
@@ -202,8 +193,9 @@ function App() {
         });
       }
 
-      for (let i = 0; i < Number(counters[1]); i++) {
+      for (let i = 0; i < Number(orderCount); i++) {
         const o = await instance.getOrder(i);
+
         orderList.push({
           id: Number(o[0]),
           buyer: o[1],
@@ -220,8 +212,9 @@ function App() {
         });
       }
 
-      for (let i = 0; i < Number(counters[2]); i++) {
+      for (let i = 0; i < Number(invoiceCount); i++) {
         const inv = await instance.getInvoice(i);
+
         invoiceList.push({
           id: Number(inv[0]),
           orderId: Number(inv[1]),
@@ -231,11 +224,18 @@ function App() {
         });
       }
 
+      console.log("Invoice count:", invoiceCount.toString());
+      console.log("Loaded invoices:", invoiceList);
+
       setProducts(productList);
       setOrders(orderList);
       setInvoices(invoiceList);
+
     } catch (error: any) {
-      setMessage(error.shortMessage || error.message || "Nepavyko gauti duomenų.");
+      console.error(error);
+      setMessage(
+        error.shortMessage || error.message || "Nepavyko gauti duomenų."
+      );
     }
   }
 
@@ -255,7 +255,7 @@ function App() {
         ? await method(...args, { value })
         : await method(...args);
 
-      setMessage("Operacija siunčiama į Hardhat tinklą...");
+      setMessage("Operacija siunčiama į Sepolia tinklą...");
 
       const receipt = await tx.wait();
 
@@ -407,7 +407,9 @@ function App() {
                 <label>Užsakymo ID</label>
                 <input type="number" value={orderId} onChange={(e) => setOrderId(e.target.value)} />
 
-                <button disabled={loading} onClick={() => execute("sendInvoice", [BigInt(orderId)])}>
+                <button disabled={loading} onClick={async () => {
+                  await execute("sendInvoice", [BigInt(orderId)]);
+                  }}>
                   Išsiųsti sąskaitą
                 </button>
                 <button disabled={loading} onClick={async () => {
